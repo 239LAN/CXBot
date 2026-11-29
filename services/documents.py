@@ -70,6 +70,16 @@ def _open_zip(data: bytes) -> zipfile.ZipFile:
     return archive
 
 
+def _parse_xml(data: bytes) -> ET.Element:
+    """解析 Office XML；拒绝 DTD/实体声明，避免实体膨胀与外部实体攻击。"""
+    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+        raise DocumentError("文档包含不支持的 XML 声明")
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise DocumentError("文档内容不是有效的 XML") from exc
+
+
 def _docx_paragraph_text(element: ET.Element) -> str:
     parts: list[str] = []
     for node in element.iter():
@@ -89,10 +99,7 @@ def _extract_docx(data: bytes) -> str:
             xml = archive.read("word/document.xml")
         except KeyError as exc:
             raise DocumentError("docx 缺少正文内容") from exc
-    try:
-        root = ET.fromstring(xml)
-    except ET.ParseError as exc:
-        raise DocumentError("docx 内容不是有效的 XML") from exc
+    root = _parse_xml(xml)
 
     body = root.find(W + "body")
     if body is None:
@@ -127,9 +134,10 @@ def _extract_pptx(data: bytes) -> str:
         parts: list[str] = []
         for index, name in enumerate(slides, start=1):
             try:
-                root = ET.fromstring(archive.read(name))
-            except (KeyError, ET.ParseError) as exc:
+                content = archive.read(name)
+            except KeyError as exc:
                 raise DocumentError("pptx 幻灯片内容无效") from exc
+            root = _parse_xml(content)
             blocks: list[str] = []
             for paragraph in root.iter(A + "p"):
                 text = "".join(node.text or "" for node in paragraph.iter(A + "t"))
@@ -155,13 +163,14 @@ def _extract_xlsx(data: bytes) -> str:
         shared: list[str] = []
         if "xl/sharedStrings.xml" in archive.namelist():
             try:
-                root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
-                for item in root.findall(S + "si"):
-                    shared.append(
-                        "".join(node.text or "" for node in item.iter(S + "t"))
-                    )
-            except ET.ParseError as exc:
+                content = archive.read("xl/sharedStrings.xml")
+            except KeyError as exc:
                 raise DocumentError("xlsx 共享字符串无效") from exc
+            root = _parse_xml(content)
+            for item in root.findall(S + "si"):
+                shared.append(
+                    "".join(node.text or "" for node in item.iter(S + "t"))
+                )
 
         sheets = [
             name
@@ -173,9 +182,10 @@ def _extract_xlsx(data: bytes) -> str:
         parts: list[str] = []
         for index, name in enumerate(sheets, start=1):
             try:
-                root = ET.fromstring(archive.read(name))
-            except (KeyError, ET.ParseError) as exc:
+                content = archive.read(name)
+            except KeyError as exc:
                 raise DocumentError("xlsx 工作表内容无效") from exc
+            root = _parse_xml(content)
             lines: list[str] = []
             for row in root.iter(S + "row"):
                 if len(lines) >= MAX_SHEET_ROWS:
@@ -190,7 +200,10 @@ def _extract_xlsx(data: bytes) -> str:
                     value = ""
                     if cell_type == "s":
                         raw = cell.find(S + "v")
-                        idx = int(raw.text) if raw is not None and raw.text else -1
+                        try:
+                            idx = int(raw.text) if raw is not None and raw.text else -1
+                        except (TypeError, ValueError):
+                            idx = -1
                         if 0 <= idx < len(shared):
                             value = shared[idx]
                     elif cell_type == "inlineStr":

@@ -92,11 +92,16 @@ class ContextStore:
 
         path = self._path(key)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"key": key, "messages": messages}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp.replace(path)
+        try:
+            tmp.write_text(
+                json.dumps(
+                    {"key": key, "messages": messages}, ensure_ascii=False, indent=2
+                ),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except OSError:
+            logger.warning("上下文写入失败：%s", path, exc_info=True)
 
     def reset(self, key: str) -> None:
         self._path(key).unlink(missing_ok=True)

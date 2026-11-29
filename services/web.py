@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -106,6 +107,39 @@ def _validate_url(url: str) -> str:
         or ip.is_multicast
     ):
         raise WebError("不允许访问本机或内网地址")
+    return target
+
+
+async def _assert_public_host(url: str) -> str:
+    """校验 URL 的解析结果全部是公网地址，防止域名指向内网绕过 SSRF 防护。"""
+    target = _validate_url(url)
+    parts = urlsplit(target)
+    host = (parts.hostname or "").strip()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return target  # 字面 IP 已在 _validate_url 中校验
+
+    try:
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise WebError("URL 端口不合法") from exc
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise WebError("域名解析失败") from exc
+    if not infos:
+        raise WebError("域名解析失败")
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(str(info[4][0]))
+        except ValueError as exc:
+            raise WebError("不允许访问本机或内网地址") from exc
+        if not address.is_global:
+            raise WebError("不允许访问本机或内网地址")
     return target
 
 
@@ -423,7 +457,7 @@ class WebTools:
     async def fetch(self, url: object, max_chars: object = None) -> str:
         if not isinstance(url, str) or not url.strip():
             raise WebError("url 不能为空")
-        target = _validate_url(url)
+        target = await _assert_public_host(url)
         limit = self._resolve_chars(max_chars)
 
         final_url = target
@@ -435,10 +469,12 @@ class WebTools:
             rendered = await self._render(target)
             if rendered is not None:
                 final_url, html_text = rendered
+                final_url = await _assert_public_host(final_url)
                 mode = "playwright"
                 return self._page_payload(final_url, html_text, limit, mode, "text/html")
 
         final_url, content_type, body = await self._curl(target)
+        final_url = await _assert_public_host(final_url)
         if "json" in content_type.lower() or content_type.startswith("text/plain"):
             text = _decode_body(body, content_type)
             truncated = len(text) > limit
@@ -521,8 +557,11 @@ class WebTools:
                 proc.communicate(), timeout=self._fetch_timeout + 5
             )
         except asyncio.TimeoutError:
-            proc.kill()
+            await self._terminate(proc)
             raise WebError("抓取超时")
+        except asyncio.CancelledError:
+            await self._terminate(proc)
+            raise
 
         raw = stdout or b""
         meta = ""
@@ -542,6 +581,19 @@ class WebTools:
         if status and not status.startswith("2"):
             raise WebError(f"抓取失败：HTTP {status}")
         return final_url or url, content_type, raw
+
+    @staticmethod
+    async def _terminate(proc: asyncio.subprocess.Process) -> None:
+        """终止 curl 并回收，避免僵尸进程或取消后继续抓取。"""
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except (asyncio.TimeoutError, OSError, ProcessLookupError):
+            pass
 
     async def _http_fetch(self, url: str) -> tuple[str, str, bytes]:
         timeout = aiohttp.ClientTimeout(total=self._fetch_timeout)

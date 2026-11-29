@@ -612,14 +612,21 @@ class WorkspaceTools:
         self._touch(root, target)
 
         if start_line is None and end_line is None:
-            raw = target.read_bytes()
+            # 只读取上限附近的内容，避免一次性把大文件（最大 200MB）读进内存
+            with target.open("rb") as handle:
+                raw = handle.read(MAX_READ_BYTES + 4)
+            truncated = len(raw) > MAX_READ_BYTES
+            chunk = raw[:MAX_READ_BYTES] if truncated else raw
             try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                raise ToolError("不是 UTF-8 文本文件，暂不支持读取二进制内容")
-
-            if len(raw) > MAX_READ_BYTES:
-                text = text[:MAX_READ_BYTES] + "\n…（内容超过 64KB，已截断）"
+                text = chunk.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if truncated and exc.reason == "unexpected end of data":
+                    # 截断恰好落在多字节字符中间，丢掉不完整的尾部
+                    text = chunk[: exc.start].decode("utf-8")
+                else:
+                    raise ToolError("不是 UTF-8 文本文件，暂不支持读取二进制内容")
+            if truncated:
+                text += "\n…（内容超过 64KB，已截断）"
             return text
 
         start = self._line_no(start_line, "start_line", 1)

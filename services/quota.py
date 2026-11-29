@@ -123,7 +123,10 @@ class QuotaManager:
 
         async with self._lock:
             keys = self._period_keys()
-            record = self._data["scopes"].setdefault(scope, {})
+            record = self._data["scopes"].get(scope)
+            if not isinstance(record, dict):
+                record = {}
+                self._data["scopes"][scope] = record
             self._touch(record, keys)
             for period, _label in PERIODS:
                 record[period]["used"] += credits
@@ -164,7 +167,10 @@ class QuotaManager:
         """重置该用户/群的日、周、月用量（不影响全站累计）。"""
         async with self._lock:
             keys = self._period_keys()
-            record = self._data["scopes"].setdefault(scope, {})
+            record = self._data["scopes"].get(scope)
+            if not isinstance(record, dict):
+                record = {}
+                self._data["scopes"][scope] = record
             self._touch(record, keys)
             for period, _label in PERIODS:
                 record[period]["used"] = 0
@@ -231,7 +237,12 @@ class QuotaManager:
                 scopes = data.get("scopes")
                 global_record = data.get("global")
                 if isinstance(scopes, dict) and isinstance(global_record, dict):
-                    return {"scopes": scopes, "global": global_record}
+                    clean = {
+                        str(key): value
+                        for key, value in scopes.items()
+                        if isinstance(value, dict)
+                    }
+                    return {"scopes": clean, "global": global_record}
         except FileNotFoundError:
             pass
         except (OSError, ValueError):

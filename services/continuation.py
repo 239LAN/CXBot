@@ -37,7 +37,14 @@ class ContinuationStore:
         if not text:
             self._items.pop(key, None)
             return
-        self._items[key] = (text, time.monotonic())
+        now = time.monotonic()
+        if len(self._items) > 64:
+            self._items = {
+                item_key: item
+                for item_key, item in self._items.items()
+                if now - item[1] <= CONTINUE_TTL
+            }
+        self._items[key] = (text, now)
 
     def take(
         self, key: str, limit: int, markdown: bool = True

@@ -526,7 +526,10 @@ class ChatHandler:
             self._context_locks.pop(key, None)
         if task.cancelled():
             return
-        exc = task.exception()
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
         if exc is not None:
             logger.error("处理消息失败：%s", key, exc_info=exc)
 
@@ -661,7 +664,11 @@ class ChatHandler:
                 event.group_role = await self._api.group_member_role(
                     event.group_openid or "", event.user_openid
                 )
-            reply = await self._commands.route(event, text)
+            try:
+                reply = await self._commands.route(event, text)
+            except Exception:
+                logger.exception("指令执行失败：%s", command)
+                reply = "指令执行失败，请稍后再试。"
             await self._reply(event, reply)
             return
 
@@ -1063,6 +1070,10 @@ class ChatHandler:
     async def _download_attachment(
         self, url: str, max_bytes: int
     ) -> tuple[bytes, str] | None:
+        parts = urlsplit(url or "")
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            logger.warning("附件下载地址不合法，已跳过：%s", url)
+            return None
         try:
             timeout = aiohttp.ClientTimeout(total=ATTACHMENT_DOWNLOAD_TIMEOUT)
             # QQ 富媒体 CDN 对默认 UA 偶发 403，带上浏览器 UA 更稳
@@ -1249,7 +1260,15 @@ class ChatHandler:
         attachments: list[dict],
     ) -> None:
         pending = self._pending_uploads.get(key)
-        if pending is None or time.monotonic() - pending.updated_at > PENDING_UPLOAD_TTL:
+        now = time.monotonic()
+        if len(self._pending_uploads) > 32:
+            # 清理长时间未跟进的暂存附件，避免内存随用户数增长
+            self._pending_uploads = {
+                item_key: item
+                for item_key, item in self._pending_uploads.items()
+                if now - item.updated_at <= PENDING_UPLOAD_TTL
+            }
+        if pending is None or now - pending.updated_at > PENDING_UPLOAD_TTL:
             pending = PendingUploads()
 
         pending.images = (pending.images + images)[-self._config.image_max_count :]
@@ -1777,7 +1796,9 @@ class ChatHandler:
             closing = close_fences(body)[len(body):]
             append_body(closing, STREAM_SAFE_CHARS)
 
-        final_display = STREAM_PREFIX + body
+        if not body:
+            append_body(FALLBACK_REPLY, STREAM_SAFE_CHARS)
+            llm_failed = True
 
         if started and stream_broken:
             # 流式消息已不可更新（被拒绝），把还没下发的内容用普通消息补发
@@ -1817,8 +1838,8 @@ class ChatHandler:
                     markdown=markdown_enabled,
                 )
         else:
-            # 没有成功创建过流式消息，用普通消息兜底
-            await self._reply(event, final_display, markdown=markdown_enabled)
+            # 没有成功创建过流式消息，用普通消息兜底（不带流式零宽前缀）
+            await self._reply(event, body, markdown=markdown_enabled)
 
         ok = not (llm_failed or rounds_exhausted)
         return full_answer, ok
@@ -1834,6 +1855,24 @@ class ChatHandler:
         )
 
     async def _run_tool(
+        self,
+        event: MessageEvent,
+        tool_name: str,
+        arguments: str,
+        reply_seq: dict | None,
+        unlimited: bool = False,
+    ) -> str:
+        try:
+            return await self._dispatch_tool(
+                event, tool_name, arguments, reply_seq, unlimited
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("工具执行异常：%s", tool_name)
+            return "工具执行异常，请换一种方式重试。"
+
+    async def _dispatch_tool(
         self,
         event: MessageEvent,
         tool_name: str,
@@ -2043,9 +2082,9 @@ class ChatHandler:
             )
         except ToolError as exc:
             return f"工具执行失败：{exc}"
-        except Exception as exc:
+        except Exception:
             logger.exception("读取待发送文件失败")
-            return f"工具执行失败：{exc}"
+            return "工具执行失败：读取文件出错"
 
         if not self._admins.is_admin(event.user_openid):
             # 先按文件大小预估积分，避免上传成功后才因额度不足而透支
@@ -2357,7 +2396,7 @@ class ChatHandler:
                     reasoning_effort=reasoning_effort,
                     system_suffix=system_suffix,
                 )
-            except LLMError:
+            except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
                 logger.exception("生成回复失败：%s", key)
                 await self._reply(event, fallback, markdown=markdown)
                 return

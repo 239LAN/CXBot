@@ -194,12 +194,14 @@ def plain_motd(description: object) -> str:
     """把聊天组件或字符串转成纯文本 MOTD。"""
     chunks: list[str] = []
 
-    def walk(node: object) -> None:
+    def walk(node: object, depth: int = 0) -> None:
+        if depth > 32:
+            return
         if isinstance(node, str):
             chunks.append(node)
         elif isinstance(node, list):
             for item in node:
-                walk(item)
+                walk(item, depth + 1)
         elif isinstance(node, dict):
             text = node.get("text")
             if isinstance(text, str):
@@ -209,7 +211,7 @@ def plain_motd(description: object) -> str:
             extra = node.get("extra")
             if isinstance(extra, list):
                 for item in extra:
-                    walk(item)
+                    walk(item, depth + 1)
 
     walk(description)
     raw = _LEGACY_CODE.sub("", "".join(chunks))

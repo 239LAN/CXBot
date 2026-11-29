@@ -38,6 +38,20 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 CONTINUE_HINT = "\n\n……\n\n发送[/继续]继续"
 
 
+def _as_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_file_name(name: str) -> str:
+    """只保留文件名本身，去掉控制字符并限制长度，避免异常名称进入 QQ 接口。"""
+    base = Path(str(name or "")).name
+    base = "".join(char for char in base if char >= " " and char != "\x7f")
+    return base.strip()[:120] or "file"
+
+
 def _attachment_note(event: MessageEvent) -> str:
     parts: list[str] = []
     if event.image_attachments:
@@ -81,6 +95,7 @@ class ManualConsole:
         self._sessions: dict[str, dict] = {}
         self._held: set[str] = set()
         self._live: dict[str, dict] = {}
+        self._started = False
         self._load()
 
     # ---------- 数据 ----------
@@ -101,12 +116,13 @@ class ManualConsole:
                 messages = entry.get("messages")
                 if not isinstance(messages, list):
                     messages = []
+                last = entry.get("last")
                 self._sessions[key] = {
                     "messages": [m for m in messages if isinstance(m, dict)][
                         -self._history :
                     ],
-                    "last": entry.get("last") if isinstance(entry.get("last"), dict) else {},
-                    "unread": max(0, int(entry.get("unread") or 0)),
+                    "last": last if isinstance(last, dict) else {},
+                    "unread": max(0, _as_int(entry.get("unread"))),
                 }
         held = data.get("held")
         if isinstance(held, list):
@@ -171,6 +187,8 @@ class ManualConsole:
         return self._code_for(window), remaining
 
     def code_text(self) -> str:
+        if not self._started:
+            return "网页控制台未启动成功，请查看服务器日志或检查端口占用。"
         code, remaining = self.current_code()
         return (
             f"网页控制台验证码：{code}\n"
@@ -211,6 +229,10 @@ class ManualConsole:
     def _allow_attempt(self, ip: str) -> bool:
         """限制单个 IP 每分钟的验证码尝试次数。"""
         now = time.time()
+        if len(self._attempts) > 1024:
+            self._attempts = {
+                key: item for key, item in self._attempts.items() if now - item[1] <= 60
+            }
         count, start = self._attempts.get(ip, (0, now))
         if now - start > 60:
             count, start = 0, now
@@ -223,6 +245,8 @@ class ManualConsole:
 
     async def submit(self, event: MessageEvent) -> bool:
         """记录收到的消息。返回该会话是否处于人工接管状态。"""
+        if not self._started:
+            return False
         text = (event.content or "").strip()
         note = _attachment_note(event)
         if note:
@@ -366,7 +390,7 @@ class ManualConsole:
         caption: str = "",
     ) -> str:
         """人工发送图片或文件，失败时返回错误信息。"""
-        file_name = (file_name or "file").strip() or "file"
+        file_name = _safe_file_name(file_name)
         caption = (caption or "").strip()
         if not data:
             return "文件内容为空"
@@ -558,15 +582,23 @@ class ManualConsole:
             }
         )
 
+    @staticmethod
+    async def _json_object(request: web.Request) -> dict | None:
+        """读取 JSON 请求体，只接受对象；非法时返回 None。"""
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
     async def _api_login(self, request: web.Request) -> web.Response:
         ip = request.remote or "unknown"
         if not self._allow_attempt(ip):
             return web.json_response(
                 {"ok": False, "error": "尝试次数过多，请稍后再试"}, status=429
             )
-        try:
-            payload = await request.json()
-        except ValueError:
+        payload = await self._json_object(request)
+        if payload is None:
             return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
         code = str(payload.get("code") or "")
         if not self.verify_code(code):
@@ -613,9 +645,8 @@ class ManualConsole:
     async def _api_send(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
             return web.json_response({"ok": False, "error": "未登录"}, status=401)
-        try:
-            payload = await request.json()
-        except ValueError:
+        payload = await self._json_object(request)
+        if payload is None:
             return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
         key = str(payload.get("key") or "")
         text = str(payload.get("text") or "")
@@ -629,9 +660,8 @@ class ManualConsole:
     async def _api_send_media(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
             return web.json_response({"ok": False, "error": "未登录"}, status=401)
-        try:
-            payload = await request.json()
-        except ValueError:
+        payload = await self._json_object(request)
+        if payload is None:
             return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
         key = str(payload.get("key") or "")
         if not key:
@@ -654,9 +684,8 @@ class ManualConsole:
     async def _api_takeover(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
             return web.json_response({"ok": False, "error": "未登录"}, status=401)
-        try:
-            payload = await request.json()
-        except ValueError:
+        payload = await self._json_object(request)
+        if payload is None:
             return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
         key = str(payload.get("key") or "")
         if not key:
@@ -701,9 +730,11 @@ class ManualConsole:
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
+        self._started = True
         logger.info("网页控制台：http://%s:%d", self._host, self._port)
 
     async def stop(self) -> None:
+        self._started = False
         for ws in list(self._ws):
             await ws.close()
         self._ws.clear()

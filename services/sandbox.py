@@ -14,6 +14,7 @@ Linux 优先使用 bubblewrap（bwrap）隔离进程，只把用户工作空间�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import secrets
@@ -197,20 +198,32 @@ class CommandSandbox:
                 read_task = asyncio.create_task(drain())
                 timed_out = False
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=seconds)
-                except asyncio.TimeoutError:
-                    timed_out = True
-                    self._kill(proc)
-                    await proc.wait()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=seconds)
+                    except asyncio.TimeoutError:
+                        timed_out = True
+                        self._kill(proc)
+                        await proc.wait()
 
-                try:
-                    await asyncio.wait_for(read_task, timeout=2)
-                except asyncio.TimeoutError:
+                    try:
+                        await asyncio.wait_for(read_task, timeout=2)
+                    except asyncio.TimeoutError:
+                        read_task.cancel()
+                        await asyncio.gather(read_task, return_exceptions=True)
+                except BaseException:
+                    # 会话取消或异常时，确保子进程与输出读取任务都被回收
+                    self._kill(proc)
                     read_task.cancel()
-                    await asyncio.gather(read_task, return_exceptions=True)
+                    with contextlib.suppress(BaseException):
+                        await asyncio.gather(read_task, return_exceptions=True)
+                    with contextlib.suppress(BaseException):
+                        await proc.wait()
+                    raise
 
                 elapsed = time.monotonic() - started
-                network_bytes = self._ip_bytes(unit) if unit else 0
+                network_bytes = (
+                    await asyncio.to_thread(self._ip_bytes, unit) if unit else 0
+                )
                 if usage is not None:
                     usage["sandbox_seconds"] = elapsed
                     usage["network_bytes"] = network_bytes

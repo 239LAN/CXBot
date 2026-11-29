@@ -95,6 +95,11 @@ async def run(config: Config) -> None:
                 max_upload_mb=config.console_upload_mb,
                 continuations=continuations,
             )
+            try:
+                await console.start()
+            except Exception:
+                logger.exception("网页控制台启动失败，机器人继续运行")
+                console = None
 
         updater = Updater(config, session)
 
@@ -126,12 +131,6 @@ async def run(config: Config) -> None:
 
         cleanup_task = asyncio.create_task(_cleanup_loop(workspace, admins))
         update_task = asyncio.create_task(updater.loop())
-
-        if console is not None:
-            try:
-                await console.start()
-            except Exception:
-                logger.exception("网页控制台启动失败，机器人继续运行")
 
         logger.info("CXBot v%s 启动，AppID=%s", __version__, config.app_id)
         try:

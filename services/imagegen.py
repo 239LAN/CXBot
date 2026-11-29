@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import json
 import logging
 import math
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -179,7 +181,7 @@ class ImageClient:
                 status = resp.status
         except aiohttp.ClientError as exc:
             raise ImageError(f"图片接口连接失败：{exc}") from exc
-        except TimeoutError as exc:
+        except asyncio.TimeoutError as exc:
             raise ImageError("图片生成超时，请稍后重试或换更快的模型") from exc
 
         if status == 400 and "response_format" in text:
@@ -191,7 +193,7 @@ class ImageClient:
                 ) as resp:
                     text = await resp.text()
                     status = resp.status
-            except (aiohttp.ClientError, TimeoutError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise ImageError(f"图片接口调用失败：{exc}") from exc
 
         if status != 200:
@@ -237,6 +239,9 @@ class ImageClient:
         return data, ext
 
     async def _download(self, url: str) -> bytes:
+        parts = urlsplit(url or "")
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            raise ImageError("图片下载地址不合法")
         try:
             async with self._session.get(
                 url, timeout=aiohttp.ClientTimeout(total=60)
@@ -253,3 +258,5 @@ class ImageClient:
                 return b"".join(chunks)
         except aiohttp.ClientError as exc:
             raise ImageError(f"图片下载失败：{exc}") from exc
+        except asyncio.TimeoutError as exc:
+            raise ImageError("图片下载超时") from exc

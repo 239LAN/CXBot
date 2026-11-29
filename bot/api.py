@@ -260,23 +260,46 @@ class QQBotAPI:
             timeout=aiohttp.ClientTimeout(total=30),
         )
         upload_id = str(prepared.get("upload_id") or "")
-        parts = sorted(
-            prepared.get("parts") or [], key=lambda item: int(item.get("index", 0))
-        )
-        if not upload_id or not parts:
+        raw_parts = prepared.get("parts")
+        if not isinstance(raw_parts, list):
+            raw_parts = []
+        parsed: list[tuple[int, str, dict]] = []
+        for item in raw_parts:
+            if not isinstance(item, dict):
+                continue
+            try:
+                index = int(item.get("index", 0))
+            except (TypeError, ValueError) as exc:
+                raise QQBotAPIError(
+                    200, None, "预上传响应 parts 格式不正确", path
+                ) from exc
+            presigned_url = str(item.get("presigned_url") or "").strip()
+            if not presigned_url:
+                raise QQBotAPIError(
+                    200, None, f"分片 {index} 缺少上传地址", path
+                )
+            parsed.append((index, presigned_url, item))
+        parsed.sort(key=lambda entry: entry[0])
+        if not upload_id or not parsed:
             raise QQBotAPIError(200, None, "预上传响应缺少 upload_id 或 parts", path)
 
         offset = 0
-        for part in parts:
-            index = int(part.get("index", 0))
-            block_size = int(part.get("block_size") or prepared.get("block_size") or 0)
+        for index, presigned_url, part in parsed:
+            try:
+                block_size = int(
+                    part.get("block_size") or prepared.get("block_size") or 0
+                )
+            except (TypeError, ValueError) as exc:
+                raise QQBotAPIError(
+                    200, None, "预上传响应 block_size 格式不正确", path
+                ) from exc
             if block_size <= 0:
                 raise QQBotAPIError(200, None, "预上传响应缺少 block_size", path)
             chunk = data[offset : offset + block_size]
             if not chunk:
                 raise QQBotAPIError(200, None, f"分片 {index} 内容为空", path)
 
-            await self._put_part(str(part["presigned_url"]), chunk)
+            await self._put_part(presigned_url, chunk)
             await self._request(
                 "POST",
                 f"/v2/users/{openid}/upload_part_finish",
@@ -295,7 +318,7 @@ class QQBotAPI:
                 200, None, f"分片未覆盖完整文件（{offset}/{size}）", path
             )
 
-        logger.info("分片上传完成：%s，%d 字节，%d 片", file_name, size, len(parts))
+        logger.info("分片上传完成：%s，%d 字节，%d 片", file_name, size, len(parsed))
         return await self.upload_c2c_file(
             openid,
             file_name=file_name,

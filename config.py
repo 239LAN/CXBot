@@ -38,12 +38,22 @@ def _get(name: str, default: str = "") -> str:
 
 def _get_int(name: str, default: int) -> int:
     raw = _get(name)
-    return int(raw) if raw else default
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"环境变量 {name} 必须是整数，当前值：{raw}") from exc
 
 
 def _get_float(name: str, default: float) -> float:
     raw = _get(name)
-    return float(raw) if raw else default
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"环境变量 {name} 必须是数字，当前值：{raw}") from exc
 
 
 def _get_bool(name: str, default: bool) -> bool:

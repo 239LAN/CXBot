@@ -97,7 +97,10 @@ def generate_codes(
         generated.append(code)
 
     data["codes"] = codes
-    _save(path, data)
+    try:
+        _save(path, data)
+    except OSError as exc:
+        raise ResetCodeError("重置码文件写入失败") from exc
     return generated
 
 

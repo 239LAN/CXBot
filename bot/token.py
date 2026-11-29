@@ -56,7 +56,12 @@ class AccessTokenManager:
             if not token:
                 raise AuthError(f"AccessToken 响应缺少字段：{raw}")
 
-            expires_in = int(data.get("expires_in") or 7200)
+            try:
+                expires_in = int(data.get("expires_in") or 7200)
+            except (TypeError, ValueError):
+                expires_in = 7200
+            if expires_in <= 0:
+                expires_in = 7200
             self._token = token
             self._expires_at = time.monotonic() + expires_in
             logger.info("已刷新 AccessToken，%s 秒后过期", expires_in)

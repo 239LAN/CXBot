@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from typing import Awaitable, Callable
 
 import aiohttp
@@ -55,16 +56,22 @@ class GatewayClient:
 
     async def run(self) -> None:
         self._running = True
+        backoff = 3.0
         while self._running:
+            started = time.monotonic()
             try:
                 await self._connect_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("网关连接异常，3 秒后重连")
+                logger.exception("网关连接异常，%.0f 秒后重连", backoff)
             if not self._running:
                 break
-            await asyncio.sleep(3)
+            # 连接稳定超过 60 秒视为健康，重置退避时间，避免长时间运行后重连过慢
+            if time.monotonic() - started >= 60:
+                backoff = 3.0
+            await asyncio.sleep(backoff)
+            backoff = min(60.0, backoff * 2)
 
     def stop(self) -> None:
         self._running = False
@@ -80,7 +87,13 @@ class GatewayClient:
             try:
                 async for raw in ws:
                     if raw.type == aiohttp.WSMsgType.TEXT:
-                        payload = json.loads(raw.data)
+                        try:
+                            payload = json.loads(raw.data)
+                        except ValueError:
+                            logger.warning("网关返回了无法解析的数据，已忽略")
+                            continue
+                        if not isinstance(payload, dict):
+                            continue
                         if payload.get("s") is not None:
                             self._seq = payload["s"]
 
@@ -184,14 +197,18 @@ class GatewayClient:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.debug("心跳循环结束", exc_info=True)
+            logger.warning("心跳循环异常，关闭连接等待重连", exc_info=True)
+            with contextlib.suppress(Exception):
+                await ws.close()
 
     async def _send_heartbeat(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         await ws.send_json({"op": OP_HEARTBEAT, "d": self._seq})
 
     async def _dispatch(self, payload: dict) -> None:
         event_type = payload.get("t")
-        data = payload.get("d") or {}
+        data = payload.get("d")
+        if not isinstance(data, dict):
+            data = {}
 
         if event_type == "READY":
             self._session_id = data.get("session_id")
@@ -208,9 +225,9 @@ class GatewayClient:
             return
 
         if event_type in GROUP_EVENT_TYPES:
-            if self._on_group_event is None or not isinstance(data, dict):
+            if self._on_group_event is None:
                 return
-            event_id = str(payload.get("id") or "")
+            event_id = str(payload.get("id") or data.get("id") or "")
             try:
                 await self._on_group_event(event_type, data, event_id)
             except Exception:

@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 REPO = "239LAN/CXBot"
 RELEASE_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+ASSET_PREFIX = f"https://github.com/{REPO}/releases/download/"
 API_HEADERS = {
     "Accept": "application/vnd.github+json",
     "User-Agent": "CXBot-Updater",
@@ -94,7 +95,9 @@ def cron_matches(expr: str, moment: dt.datetime) -> bool:
         return False
     minute, hour, dom, month, dow = fields
     weekday = (moment.weekday() + 1) % 7  # 周一=1 … 周日=0
-    dow = dow.replace("7", "0")
+    dow = ",".join(
+        "0" if item.strip() == "7" else item for item in dow.split(",")
+    )
     return (
         _field_matches(minute, moment.minute, 59)
         and _field_matches(hour, moment.hour, 23)
@@ -137,6 +140,8 @@ class Updater:
         except (asyncio.TimeoutError, json.JSONDecodeError) as exc:
             raise UpdateError(f"请求失败：{exc}") from exc
 
+        if not isinstance(data, dict):
+            raise UpdateError("响应格式不正确")
         tag = str(data.get("tag_name") or "").strip()
         if not tag:
             raise UpdateError("响应缺少版本号")
@@ -145,20 +150,27 @@ class Updater:
         url = ""
         for asset in assets:
             name = str(asset.get("name") or "")
-            if name == preferred and asset.get("browser_download_url"):
-                url = str(asset["browser_download_url"])
+            candidate = str(asset.get("browser_download_url") or "")
+            if (
+                name == preferred
+                and candidate.startswith(ASSET_PREFIX)
+            ):
+                url = candidate
                 break
         if not url:
             for asset in assets:
                 name = str(asset.get("name") or "")
-                if name.endswith(".sh") and asset.get("browser_download_url"):
-                    url = str(asset["browser_download_url"])
+                candidate = str(asset.get("browser_download_url") or "")
+                if name.endswith(".sh") and candidate.startswith(ASSET_PREFIX):
+                    url = candidate
                     break
         if not url:
             raise UpdateError("该版本没有可用的安装脚本")
         return tag, url
 
     def _trigger(self, url: str) -> None:
+        if not url.startswith(ASSET_PREFIX):
+            raise OSError("安装脚本地址不在受信任范围内")
         self._pending.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._pending.with_name(self._pending.name + ".tmp")
         tmp.write_text(url + "\n", encoding="utf-8")
