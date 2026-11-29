@@ -93,11 +93,24 @@ fi
 echo "==> 解压源码"
 tail -n +"$PAYLOAD_LINE" "$0" | base64 -d > "$TMP_DIR/source.zip"
 "$PYTHON" - "$TMP_DIR/source.zip" "$TMP_DIR/source" <<'PY'
+import os
 import sys
 import zipfile
 
+dest = sys.argv[2]
 with zipfile.ZipFile(sys.argv[1]) as archive:
-    archive.extractall(sys.argv[2])
+    for member in archive.infolist():
+        name = member.filename
+        if (
+            not name
+            or os.path.isabs(name)
+            or name.startswith(("/", "\\"))
+            or ".." in name.split("/")
+        ):
+            raise SystemExit(f"安装包包含非法路径：{name}")
+        if (member.external_attr >> 16) & 0o170000 == 0o120000:
+            raise SystemExit(f"安装包包含符号链接：{name}")
+        archive.extract(member, dest)
 PY
 
 echo "==> 安装到 $PREFIX"
@@ -233,11 +246,21 @@ set -Eeuo pipefail
 PENDING="__PENDING__"
 LOG="/var/log/cxbot-update.log"
 [ -f "$PENDING" ] || exit 0
+if [ -L "$PENDING" ]; then
+    echo "更新触发文件是符号链接，已拒绝：$PENDING" >>"$LOG"
+    exit 1
+fi
 URL="$(head -n 1 "$PENDING" | tr -d '\r')"
 rm -f "$PENDING"
+NAME="${URL##*/}"
+NAME="${NAME%%\?*}"
 case "$URL" in
-    https://github.com/*/CXBot/releases/download/*) ;;
+    https://github.com/239LAN/CXBot/releases/download/*) ;;
     *) echo "非法更新地址：$URL" >>"$LOG"; exit 1 ;;
+esac
+case "$NAME" in
+    cxbot-*-install.sh) ;;
+    *) echo "非法安装包名称：$NAME" >>"$LOG"; exit 1 ;;
 esac
 TMP="$(mktemp /tmp/cxbot-update-XXXXXX.sh)"
 trap 'rm -f "$TMP"' EXIT
@@ -381,7 +404,8 @@ fi
 if command -v bwrap >/dev/null 2>&1; then
     echo "==> 已检测到 bubblewrap，命令沙箱可用"
 else
-    echo "提示：未检测到 bubblewrap，命令将以受限模式运行；建议安装：apt install -y bubblewrap"
+    echo "警告：未检测到 bubblewrap，在线命令执行将不可用（避免无隔离读取宿主文件）"
+    echo "  建议安装：apt install -y bubblewrap；如确需降级（不推荐）可设置 SANDBOX_MODE=plain"
 fi
 
 if "$PREFIX/.venv/bin/python" -c 'import playwright' >/dev/null 2>&1; then

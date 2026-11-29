@@ -7,7 +7,8 @@
 回复策略：
 - 单聊默认使用流式消息（/v2/users/{openid}/stream_messages，可用 /stream off 关闭），
   并开放 50MB 私有文件空间工具与网页工具
-- 群聊没有流式接口，使用普通文本分条回复，不开放文件工具，但支持网页搜索与抓取
+- 群聊没有流式接口，使用普通文本分条回复；工作空间与沙箱按群共享，
+  同样支持网页搜索、抓取与文件处理
 - 用户发送图片时，下载后以 base64 data URL 作为多模态输入传给模型
 """
 
@@ -34,7 +35,7 @@ except ImportError:  # 未安装 Pillow 时不做压缩
 
 from bot.api import QQBotAPI, QQBotAPIError
 from bot.commands import CommandRouter
-from bot.events import MessageEvent, attachment_kind, split_text
+from bot.events import MessageEvent, attachment_kind, split_text_with_rest
 from config import Config
 from services.admins import AdminStore
 from services.asr import ASRClient, ASRError
@@ -45,11 +46,11 @@ from services.continuation import ContinuationStore
 from services.deepseek import DeepSeekClient, LLMError, StreamState
 from services.documents import DocumentError, extract_text
 from services.imagegen import ImageClient, ImageError, TOOL_NAME as IMAGE_TOOL_NAME
-from services.markdown import close_fences, split_markdown_chunks, tail_after
+from services.markdown import close_fences, split_markdown_chunks_with_rest, tail_after
 from services.preferences import PreferenceStore
 from services.quota import QuotaManager
 from services.reset_codes import ResetCodeStore
-from services.web import WebTools
+from services.web import WebError, WebTools, _validate_url
 from services.workspace import MEMORY_FILE, ToolError, WorkspaceTools
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,7 @@ MAX_C2C_PASSIVE_REPLIES = 4  # 单聊同一条消息最多回复 4 次（含流�
 DIRECT_UPLOAD_MAX_BYTES = 5 * 1024 * 1024  # 超过后走分片上传
 PENDING_UPLOAD_TTL = 600  # 只发附件后，等待提示词的最长时间（秒）
 MAX_PENDING_ATTACHMENTS = 10
+MAX_PENDING_SESSIONS = 128  # 暂存附件的会话数硬上限，防止内存随用户数增长
 MAX_PROGRESS_CHARS = 400
 THINKING_STREAM_CHARS = 800  # 私聊开启思考显示时，最多把多少字追加到流式正文
 HEARTBEAT_INTERVAL = 8.0  # 思考或工具执行期间维持流式连接
@@ -1070,9 +1072,10 @@ class ChatHandler:
     async def _download_attachment(
         self, url: str, max_bytes: int
     ) -> tuple[bytes, str] | None:
-        parts = urlsplit(url or "")
-        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-            logger.warning("附件下载地址不合法，已跳过：%s", url)
+        try:
+            _validate_url(url or "")
+        except WebError:
+            logger.warning("附件下载地址不合法或指向内网，已跳过：%s", url)
             return None
         try:
             timeout = aiohttp.ClientTimeout(total=ATTACHMENT_DOWNLOAD_TIMEOUT)
@@ -1270,6 +1273,15 @@ class ChatHandler:
             }
         if pending is None or now - pending.updated_at > PENDING_UPLOAD_TTL:
             pending = PendingUploads()
+            if key not in self._pending_uploads and (
+                len(self._pending_uploads) >= MAX_PENDING_SESSIONS
+            ):
+                # 已满则淘汰最久未更新的一条，保证硬上限
+                oldest = min(
+                    self._pending_uploads,
+                    key=lambda item: self._pending_uploads[item].updated_at,
+                )
+                self._pending_uploads.pop(oldest, None)
 
         pending.images = (pending.images + images)[-self._config.image_max_count :]
         pending.document_blocks = (
@@ -1420,6 +1432,7 @@ class ChatHandler:
         stream_msg_id = ""
         stream_started_at = 0.0
         stream_seq = 1  # 当前流式消息占用的被动回复序号
+        stream_count = 0  # 实际创建过的流式消息条数（用于控制台被动序号记账）
         stream_prefix_len = 0  # body 中已在之前流式消息里展示过的长度
         index = 0
         last_flush = 0.0
@@ -1463,6 +1476,7 @@ class ChatHandler:
 
         async def push(content: str) -> None:
             nonlocal started, stream_msg_id, index, last_flush, stream_started_at
+            nonlocal stream_count
             async with push_lock:
                 first = not started
                 current = 0 if first else index
@@ -1489,6 +1503,7 @@ class ChatHandler:
                         )
                     started = True
                     stream_started_at = time.monotonic()
+                    stream_count += 1
                     index = 1
                     if run_state is not None:
                         run_state.streaming = True
@@ -1803,39 +1818,66 @@ class ChatHandler:
         if started and stream_broken:
             # 流式消息已不可更新（被拒绝），把还没下发的内容用普通消息补发
             tail = body[stream_prefix_len + len(last_sent_body):]
+            sent = 0
             if tail:
-                await self._reply(
+                sent, _ = await self._reply(
                     event,
                     tail,
                     start_seq=reply_seq["next"],
                     markdown=markdown_enabled,
+                    record=False,
                 )
             console = getattr(self, "_console", None)
             if console is not None:
-                await console.record_outbound(event, full_answer, replies=1)
+                # 流式消息 + 普通消息一次性记账，避免重复气泡与序号偏差
+                await console.record_outbound(
+                    event,
+                    full_answer or body,
+                    replies=max(1, stream_count) + sent,
+                )
         elif started:
             if await close_stream(body[stream_prefix_len:]):
                 console = getattr(self, "_console", None)
                 if console is not None:
-                    await console.record_outbound(event, full_answer, replies=1)
+                    await console.record_outbound(
+                        event, full_answer, replies=max(1, stream_count)
+                    )
             else:
                 tail = body[stream_prefix_len + len(last_sent_body):]
+                sent = 0
                 if tail:
-                    await self._reply(
+                    sent, _ = await self._reply(
                         event,
                         tail,
                         start_seq=reply_seq["next"],
                         markdown=markdown_enabled,
+                        record=False,
+                    )
+                console = getattr(self, "_console", None)
+                if console is not None:
+                    await console.record_outbound(
+                        event,
+                        full_answer or body,
+                        replies=max(1, stream_count) + sent,
                     )
         elif stream_prefix_len:
             # 之前的流式消息都已正常结束，只补发最后一段
             remaining = body[stream_prefix_len:]
+            sent = 0
             if remaining:
-                await self._reply(
+                sent, _ = await self._reply(
                     event,
                     remaining,
                     start_seq=reply_seq["next"],
                     markdown=markdown_enabled,
+                    record=False,
+                )
+            console = getattr(self, "_console", None)
+            if console is not None:
+                await console.record_outbound(
+                    event,
+                    full_answer or body,
+                    replies=max(1, stream_count) + sent,
                 )
         else:
             # 没有成功创建过流式消息，用普通消息兜底（不带流式零宽前缀）
@@ -2498,12 +2540,15 @@ class ChatHandler:
             seq += 1
             if reply_seq is not None:
                 reply_seq["next"] = seq
-        await self._reply(
+        _sent, rest = await self._reply(
             event,
             answer,
             start_seq=seq,
             markdown=markdown,
         )
+        if rest:
+            # 被动回复条数不足时保留剩余内容，回复末尾已附 /继续 提示
+            self._continuations.put(key, rest)
 
     async def _stream_once(
         self, event: MessageEvent, text: str, *, markdown: bool = True
@@ -2556,24 +2601,35 @@ class ChatHandler:
         text: str,
         start_seq: int = 1,
         markdown: bool = False,
-    ) -> None:
+        record: bool = True,
+    ) -> tuple[int, str]:
+        """发送文本，返回 (已发送分片数, 因条数上限未发送的剩余文本)。"""
         max_replies = (
             MAX_C2C_PASSIVE_REPLIES if event.kind == "c2c" else MAX_CHUNKS
         )
         max_chunks = min(MAX_CHUNKS, max_replies - start_seq + 1)
         if max_chunks <= 0:
             logger.warning("被动回复次数已用完，跳过文本回复：%s", event.msg_id)
-            return
+            return 0, (text or "").strip()
 
+        limit = self._config.max_reply_chars
         if markdown:
-            chunks = split_markdown_chunks(
-                text, self._config.max_reply_chars, max_chunks
-            )
+            chunks, rest = split_markdown_chunks_with_rest(text, limit, max_chunks)
         else:
-            chunks = split_text(text, self._config.max_reply_chars, max_chunks)
+            chunks, rest = split_text_with_rest(text, limit, max_chunks)
+        if rest and chunks:
+            hint = CONTINUE_HINT
+            if not chunks[-1].endswith(hint):
+                room = max(0, limit - len(hint))
+                last = chunks[-1]
+                if len(last) > room:
+                    rest = last[room:] + rest
+                    last = last[:room].rstrip()
+                chunks[-1] = last + hint
         if not chunks:
-            return
+            return 0, rest
 
+        sent = 0
         for offset, chunk in enumerate(chunks):
             seq = start_seq + offset
 
@@ -2600,17 +2656,19 @@ class ChatHandler:
             except QQBotAPIError:
                 if not markdown:
                     logger.exception("发送回复失败：%s", event.msg_id)
-                    return
+                    return sent, rest
                 logger.warning("Markdown 发送失败，回退纯文本：%s", event.msg_id)
                 try:
                     await send_chunk(False)
                 except QQBotAPIError:
                     logger.exception("发送回复失败：%s", event.msg_id)
-                    return
+                    return sent, rest
+            sent += 1
 
             if offset < len(chunks) - 1:
                 await asyncio.sleep(CHUNK_INTERVAL)
 
         console = getattr(self, "_console", None)
-        if console is not None:
-            await console.record_outbound(event, text, replies=len(chunks))
+        if console is not None and record:
+            await console.record_outbound(event, text, replies=sent)
+        return sent, rest

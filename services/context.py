@@ -42,6 +42,9 @@ def _trim(
         kept.append(message)
         total += size
     kept.reverse()
+    # 裁剪后不要留下孤立的 assistant 消息，避免部分上游要求对话以 user 开头
+    while kept and kept[0].get("role") != "user":
+        kept.pop(0)
     return kept
 
 

@@ -21,6 +21,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +97,14 @@ class CommandSandbox:
         self._bwrap = shutil.which("bwrap") if os.name == "posix" else None
         self._bwrap_usable = False
         self._systemd_run: str | None = None
+        # DNS 配置临时文件放在机器人私有的运行目录，绝不落进用户可写的工作空间
+        uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
+        self._runtime_dir = Path(tempfile.gettempdir()) / f"cxbot-sandbox-{uid}"
+        try:
+            self._runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self._runtime_dir.chmod(0o700)
+        except OSError:
+            logger.warning("沙箱运行目录创建失败：%s", self._runtime_dir, exc_info=True)
         if os.name == "posix" and self._bwrap and self._mode != "plain":
             self._bwrap_usable = self._probe_bwrap()
             if self._mode == "auto" and not self._bwrap_usable:
@@ -135,7 +144,12 @@ class CommandSandbox:
 
         cwd = Path(cwd)
         cwd.mkdir(parents=True, exist_ok=True)
-        (cwd / ".tmp").mkdir(exist_ok=True)
+        tmp_dir = cwd / ".tmp"
+        if tmp_dir.is_symlink() or (tmp_dir.exists() and not tmp_dir.is_dir()):
+            return SandboxResult(
+                "工作空间 .tmp 异常（符号链接或非目录），已拒绝执行；请删除后重试。"
+            )
+        tmp_dir.mkdir(exist_ok=True)
 
         seconds = self._clamp_timeout(timeout)
         use_bwrap = os.name == "posix" and (
@@ -149,15 +163,24 @@ class CommandSandbox:
             return SandboxResult(
                 "沙箱不可用：bubblewrap 无法创建命名空间，请检查内核配置或改用 SANDBOX_MODE=plain"
             )
+        if os.name == "posix" and not use_bwrap and self._mode != "plain":
+            # 不再静默降级为无文件隔离的 shell，避免命令读取 .env、data 等宿主文件
+            return SandboxResult(
+                "沙箱不可用：未启用 bubblewrap，已禁用命令执行。"
+                "请安装 bubblewrap，或显式设置 SANDBOX_MODE=plain（不推荐）。"
+            )
 
         env = self._build_env(cwd)
 
         # 并行任务按槽位排队；进入后按当前并发数均分 CPU 与内存
         async with self._slots:
             self._active += 1
+            cleanup_paths: list[Path] = []
             try:
                 cpu_percent, memory = self._limits_for(self._active)
-                argv = self._build_argv(cwd, command.strip(), use_bwrap)
+                argv, cleanup_paths = self._build_argv(
+                    cwd, command.strip(), use_bwrap
+                )
                 unit = ""
                 if self._systemd_run:
                     unit = f"cxbot-sbx-{secrets.token_hex(6)}"
@@ -229,6 +252,11 @@ class CommandSandbox:
                     usage["network_bytes"] = network_bytes
             finally:
                 self._active -= 1
+                for cleanup in cleanup_paths:
+                    try:
+                        cleanup.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("沙箱临时文件清理失败：%s", cleanup)
 
         if timed_out:
             return SandboxResult(
@@ -349,13 +377,18 @@ class CommandSandbox:
             value = DEFAULT_TIMEOUT
         return max(1.0, min(MAX_TIMEOUT, value))
 
-    def _build_argv(self, cwd: Path, command: str, use_bwrap: bool) -> list[str]:
+    def _build_argv(
+        self, cwd: Path, command: str, use_bwrap: bool
+    ) -> tuple[list[str], list[Path]]:
         if os.name != "posix":
-            return ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+            return (
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+                [],
+            )
 
         shell = shutil.which("sh") or "/bin/sh"
         if not use_bwrap:
-            return [shell, "-c", command]
+            return [shell, "-c", command], []
         args = [
             self._bwrap or "bwrap",
             "--die-with-parent",
@@ -372,8 +405,12 @@ class CommandSandbox:
                 continue
             real = path.resolve() if path.is_symlink() else path
             args += ["--ro-bind", str(real), src]
+        cleanup_paths: list[Path] = []
         if self._allow_network:
-            args += self._dns_mounts(cwd)
+            dns_args, dns_file = self._dns_mounts(cwd)
+            args += dns_args
+            if dns_file is not None:
+                cleanup_paths.append(dns_file)
         args += [
             "--proc",
             "/proc",
@@ -391,15 +428,18 @@ class CommandSandbox:
             "-c",
             command,
         ]
-        return args
+        return args, cleanup_paths
 
-    def _dns_mounts(self, cwd: Path) -> list[str]:
+    def _dns_mounts(self, cwd: Path) -> tuple[list[str], Path | None]:
         """给沙箱注入可用的 resolv.conf。
 
         /etc/resolv.conf 经常是指向 /run/systemd/resolve/... 的软链接，
         只挂 /etc 时软链接目标不存在，直接 bind 到 /etc/resolv.conf 会因
         跟随悬空软链接而报 No such file or directory。
         这里把解析好的内容直接挂到软链接的真实目标路径。
+
+        临时文件写到机器人私有的运行目录（不在用户可写工作空间内），
+        并以 O_EXCL|O_NOFOLLOW 创建，避免符号链接/FIFO 攻击。
         """
         source = Path("/etc/resolv.conf")
         try:
@@ -418,7 +458,7 @@ class CommandSandbox:
                 content = upstream_content
         if not content.strip():
             logger.warning("无法读取 /etc/resolv.conf，沙箱内可能无法解析域名")
-            return []
+            return [], None
 
         try:
             # 不要求目标存在：软链接悬空时也能拿到真实路径，由 bwrap 负责创建
@@ -427,7 +467,7 @@ class CommandSandbox:
             target = source
         if target == source and not source.exists():
             logger.warning("找不到 /etc/resolv.conf，沙箱内可能无法解析域名")
-            return []
+            return [], None
 
         args: list[str] = []
         resolve_dir = Path("/run/systemd/resolve")
@@ -435,15 +475,20 @@ class CommandSandbox:
             # nss-resolve 可能依赖这里的 socket 与 stub 配置
             args += ["--ro-bind", str(resolve_dir), str(resolve_dir)]
 
-        resolv_file = cwd / ".tmp" / "resolv.conf"
         try:
-            resolv_file.write_bytes(content)
+            self._runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            resolv_file = self._runtime_dir / f"resolv-{secrets.token_hex(8)}.conf"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(resolv_file, flags, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
         except OSError:
             logger.warning("沙箱 DNS 配置写入失败", exc_info=True)
-            return args
+            return args, None
         # 挂到软链接的真实目标路径，避免 open("/etc/resolv.conf") 跟随悬空软链接
         args += ["--ro-bind", str(resolv_file), str(target)]
-        return args
+        return args, resolv_file
 
     @staticmethod
     def _build_env(cwd: Path) -> dict:

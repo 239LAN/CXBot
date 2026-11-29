@@ -161,7 +161,11 @@ class Updater:
             for asset in assets:
                 name = str(asset.get("name") or "")
                 candidate = str(asset.get("browser_download_url") or "")
-                if name.endswith(".sh") and candidate.startswith(ASSET_PREFIX):
+                if (
+                    name.startswith("cxbot-")
+                    and name.endswith("-install.sh")
+                    and candidate.startswith(ASSET_PREFIX)
+                ):
                     url = candidate
                     break
         if not url:

@@ -26,6 +26,7 @@ USER_AGENT = (
 BING_URL = "https://www.bing.com/search"
 MAX_SEARCH_COUNT = 10
 MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 TOOL_SCHEMAS: list[dict] = [
     {
@@ -473,7 +474,7 @@ class WebTools:
                 mode = "playwright"
                 return self._page_payload(final_url, html_text, limit, mode, "text/html")
 
-        final_url, content_type, body = await self._curl(target)
+        final_url, content_type, body = await self._fetch_follow(target)
         final_url = await _assert_public_host(final_url)
         if "json" in content_type.lower() or content_type.startswith("text/plain"):
             text = _decode_body(body, content_type)
@@ -529,17 +530,36 @@ class WebTools:
             indent=2,
         )
 
-    async def _curl(self, url: str) -> tuple[str, str, bytes]:
-        """用 curl 抓取网页，返回 (最终 URL, Content-Type, 原始响应体)。"""
+    async def _fetch_follow(self, url: str) -> tuple[str, str, bytes]:
+        """逐跳抓取并校验重定向，避免先访问内网再检查最终 URL。"""
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            try:
+                status, content_type, body, location = await self._curl_once(current)
+            except FileNotFoundError:
+                logger.warning("系统没有 curl，改用 aiohttp 抓取")
+                return await self._http_follow(current)
+            if status in _REDIRECT_STATUSES and location:
+                current = await _assert_public_host(urljoin(current, location))
+                continue
+            if status and not 200 <= status < 300:
+                raise WebError(f"抓取失败：HTTP {status}")
+            return current, content_type, body
+        raise WebError("重定向次数过多")
+
+    async def _curl_once(self, url: str) -> tuple[int, str, bytes, str]:
+        """用 curl 抓取单跳，返回 (状态码, Content-Type, 响应体, 下一跳地址)。"""
         marker = "__CXBOT_CURL_META__"
         command = [
-            "curl", "-sS", "-L", "--compressed",
+            "curl", "-sS", "--compressed",
             "--max-time", str(int(self._fetch_timeout)),
-            "--max-redirs", str(MAX_REDIRECTS),
+            "--max-redirs", "0",
+            "--proto", "=http,https",
+            "--proto-redir", "=http,https",
             "--max-filesize", str(self._fetch_max_bytes),
             "-A", USER_AGENT,
             "-H", "Accept-Language: zh-CN,zh;q=0.9",
-            "-w", f"\n{marker}%{{http_code}}|%{{content_type}}|%{{url_effective}}",
+            "-w", f"\n{marker}%{{http_code}}|%{{content_type}}|%{{redirect_url}}",
             url,
         ]
         try:
@@ -549,8 +569,7 @@ class WebTools:
                 stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError:
-            logger.warning("系统没有 curl，改用 aiohttp 抓取")
-            return await self._http_fetch(url)
+            raise
 
         try:
             stdout, stderr = await asyncio.wait_for(
@@ -575,12 +594,13 @@ class WebTools:
                 raise WebError(f"页面超过 {self._fetch_max_bytes // 1024}KB 上限")
             raise WebError(f"curl 抓取失败：{message or f'退出码 {proc.returncode}'}")
 
-        status, content_type, final_url = (meta.split("|", 2) + ["", "", ""])[:3]
-        if status and not status.isdigit():
-            status = ""
-        if status and not status.startswith("2"):
-            raise WebError(f"抓取失败：HTTP {status}")
-        return final_url or url, content_type, raw
+        parts = (meta.split("|", 2) + ["", "", ""])[:3]
+        status_text, content_type, location = parts
+        try:
+            status = int(status_text) if status_text else 0
+        except ValueError:
+            status = 0
+        return status, content_type, raw, location
 
     @staticmethod
     async def _terminate(proc: asyncio.subprocess.Process) -> None:
@@ -595,15 +615,27 @@ class WebTools:
         except (asyncio.TimeoutError, OSError, ProcessLookupError):
             pass
 
-    async def _http_fetch(self, url: str) -> tuple[str, str, bytes]:
+    async def _http_follow(self, url: str) -> tuple[str, str, bytes]:
         timeout = aiohttp.ClientTimeout(total=self._fetch_timeout)
-        async with self._session.get(url, timeout=timeout) as resp:
-            if not 200 <= resp.status < 300:
-                raise WebError(f"抓取失败：HTTP {resp.status}")
-            raw = await resp.content.read(self._fetch_max_bytes + 1)
-            if len(raw) > self._fetch_max_bytes:
-                raise WebError(f"页面超过 {self._fetch_max_bytes // 1024}KB 上限")
-            return str(resp.url), resp.headers.get("Content-Type", ""), raw
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            async with self._session.get(
+                current, timeout=timeout, allow_redirects=False
+            ) as resp:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.headers.get("Location")
+                    if location:
+                        current = await _assert_public_host(
+                            urljoin(current, location)
+                        )
+                        continue
+                if not 200 <= resp.status < 300:
+                    raise WebError(f"抓取失败：HTTP {resp.status}")
+                raw = await resp.content.read(self._fetch_max_bytes + 1)
+                if len(raw) > self._fetch_max_bytes:
+                    raise WebError(f"页面超过 {self._fetch_max_bytes // 1024}KB 上限")
+                return str(resp.url), resp.headers.get("Content-Type", ""), raw
+        raise WebError("重定向次数过多")
 
     async def _render(self, url: str) -> tuple[str, str] | None:
         """用 Playwright 等待 JS 加载完成后取渲染后的 HTML；不可用时返回 None。"""
@@ -619,6 +651,19 @@ class WebTools:
                     context = await browser.new_context(
                         user_agent=USER_AGENT, locale="zh-CN"
                     )
+
+                    async def guard(route) -> None:
+                        request_url = route.request.url
+                        parts = urlsplit(request_url)
+                        if parts.scheme.lower() in ("http", "https"):
+                            try:
+                                _validate_url(request_url)
+                            except WebError:
+                                await route.abort()
+                                return
+                        await route.continue_()
+
+                    await context.route("**/*", guard)
                     page = await context.new_page()
                     await page.goto(
                         url,

@@ -75,6 +75,7 @@ class ManualConsole:
         port: int = 8080,
         session_hours: float = 12.0,
         max_upload_mb: int = 20,
+        cookie_secure: bool = False,
         continuations: ContinuationStore | None = None,
     ) -> None:
         self._api = api
@@ -85,6 +86,7 @@ class ManualConsole:
         self._continuations = continuations
         self._host = host
         self._port = port
+        self._cookie_secure = cookie_secure
         self._session_ttl = max(60, int(session_hours * 3600))
         self._secret = secrets.token_bytes(32)
         self._tokens: dict[str, float] = {}
@@ -613,6 +615,7 @@ class ManualConsole:
             token,
             max_age=self._session_ttl,
             httponly=True,
+            secure=self._cookie_secure,
             samesite="Lax",
             path="/",
         )
@@ -731,6 +734,12 @@ class ManualConsole:
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
         self._started = True
+        if self._host not in ("127.0.0.1", "::1", "localhost"):
+            logger.warning(
+                "网页控制台监听在非回环地址 %s，请确保网络访问受控；"
+                "建议使用反向代理并设置 CONSOLE_COOKIE_SECURE=on",
+                self._host,
+            )
         logger.info("网页控制台：http://%s:%d", self._host, self._port)
 
     async def stop(self) -> None:

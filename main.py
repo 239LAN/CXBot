@@ -93,6 +93,7 @@ async def run(config: Config) -> None:
                 port=config.console_port,
                 session_hours=config.console_session_hours,
                 max_upload_mb=config.console_upload_mb,
+                cookie_secure=config.console_cookie_secure,
                 continuations=continuations,
             )
             try:
@@ -146,7 +147,6 @@ async def run(config: Config) -> None:
             await handler.shutdown()
             if console is not None:
                 await console.stop()
-            gateway.stop()
 
 
 async def _cleanup_loop(workspace: WorkspaceTools, admins: AdminStore) -> None:

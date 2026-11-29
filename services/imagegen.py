@@ -13,11 +13,11 @@ import asyncio
 import json
 import logging
 import math
-from urllib.parse import urlsplit
 
 import aiohttp
 
 from config import Config
+from services.web import WebError, _validate_url
 
 logger = logging.getLogger(__name__)
 
@@ -239,9 +239,10 @@ class ImageClient:
         return data, ext
 
     async def _download(self, url: str) -> bytes:
-        parts = urlsplit(url or "")
-        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-            raise ImageError("图片下载地址不合法")
+        try:
+            _validate_url(url or "")
+        except WebError as exc:
+            raise ImageError(f"图片下载地址不合法：{exc}") from exc
         try:
             async with self._session.get(
                 url, timeout=aiohttp.ClientTimeout(total=60)

@@ -15,6 +15,7 @@ import time
 import aiohttp
 
 from config import Config
+from services.web import WebError, _validate_url
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,10 @@ class ASRClient:
             await asyncio.sleep(POLL_INTERVAL)
 
     async def _fetch(self, url: str) -> str:
+        try:
+            _validate_url(url or "")
+        except WebError as exc:
+            raise ASRError(f"识别结果地址不合法：{exc}") from exc
         try:
             async with self._session.get(url, timeout=self._timeout) as response:
                 body = await response.text()

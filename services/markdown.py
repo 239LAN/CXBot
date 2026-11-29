@@ -192,11 +192,13 @@ def tail_after(prefix: str, rest: str) -> str:
     return rest
 
 
-def split_markdown_chunks(text: str, limit: int, max_chunks: int = 5) -> list[str]:
-    """把文本切成若干段，每段围栏代码块都保持闭合。"""
+def split_markdown_chunks_with_rest(
+    text: str, limit: int, max_chunks: int = 5
+) -> tuple[list[str], str]:
+    """把文本切成若干段，返回 (分片, 因条数上限未发送的剩余文本)。"""
     text = (text or "").strip()
     if not text or limit <= 0:
-        return []
+        return [], ""
 
     chunks: list[str] = []
     remaining = text
@@ -208,8 +210,14 @@ def split_markdown_chunks(text: str, limit: int, max_chunks: int = 5) -> list[st
         chunk, remaining = split_markdown(remaining, limit)
         chunks.append(chunk)
 
-    if remaining and chunks:
+    return [chunk for chunk in chunks if chunk], remaining
+
+
+def split_markdown_chunks(text: str, limit: int, max_chunks: int = 5) -> list[str]:
+    """把文本切成若干段，每段围栏代码块都保持闭合。"""
+    chunks, rest = split_markdown_chunks_with_rest(text, limit, max_chunks)
+    if rest and chunks:
         # 最后一段仍然超限：硬截断后补全围栏，避免把消息切坏
         tail = chunks[-1][: max(1, limit - 8)].rstrip() + "…"
         chunks[-1] = close_fences(tail)
-    return [chunk for chunk in chunks if chunk]
+    return chunks

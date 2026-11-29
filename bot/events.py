@@ -111,11 +111,13 @@ def _parse_attachments(data: dict) -> list[dict]:
     return [dict(item) for item in items if isinstance(item, dict)]
 
 
-def split_text(text: str, limit: int, max_chunks: int = 5) -> list[str]:
-    """按长度分条，优先在换行/句末断开，超出上限时截断。"""
+def split_text_with_rest(
+    text: str, limit: int, max_chunks: int = 5
+) -> tuple[list[str], str]:
+    """按长度分条，返回 (分片, 因条数上限未发送的剩余文本)。"""
     text = (text or "").strip()
     if not text or limit <= 0:
-        return []
+        return [], ""
 
     chunks: list[str] = []
     remaining = text
@@ -137,9 +139,15 @@ def split_text(text: str, limit: int, max_chunks: int = 5) -> list[str]:
         chunks.append(remaining[:cut].strip())
         remaining = remaining[cut:].strip()
 
-    if remaining and chunks:
+    return [chunk for chunk in chunks if chunk], remaining.strip()
+
+
+def split_text(text: str, limit: int, max_chunks: int = 5) -> list[str]:
+    """按长度分条，优先在换行/句末断开，超出上限时截断。"""
+    chunks, rest = split_text_with_rest(text, limit, max_chunks)
+    if rest and chunks:
         chunks[-1] = chunks[-1][: max(1, limit - 1)].rstrip() + "…"
-    return [chunk for chunk in chunks if chunk]
+    return chunks
 
 
 def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:

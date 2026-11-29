@@ -187,6 +187,7 @@ class Config:
     console_history: int
     console_session_hours: float
     console_upload_mb: int
+    console_cookie_secure: bool
 
     auto_update_enabled: bool
     auto_update_schedule: str
@@ -350,6 +351,7 @@ class Config:
                 0.1, _get_float("CONSOLE_SESSION_HOURS", 12.0)
             ),
             console_upload_mb=max(1, min(50, _get_int("CONSOLE_UPLOAD_MB", 20))),
+            console_cookie_secure=_get_bool("CONSOLE_COOKIE_SECURE", False),
             auto_update_enabled=_get_bool("AUTO_UPDATE_ENABLED", False),
             auto_update_schedule=_get("AUTO_UPDATE_SCHEDULE", "1h"),
             update_pending_file=Path(
