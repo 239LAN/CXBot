@@ -24,6 +24,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -121,6 +122,12 @@ class RunState:
     task: asyncio.Task | None = None
     streaming: bool = False
     partial: str = ""
+    history_text: str = ""  # 本轮用户输入（写入上下文用）
+    answer: str = ""  # 已实际下发的回复正文（取消时写入上下文）
+    close_callback: Callable[[], Awaitable[None]] | None = None
+    context_written: bool = False  # 本轮是否已写入上下文，避免取消时重复追加
+    stream_count: int = 0  # 已创建的流式消息条数
+    next_seq: int = 1  # 下一条被动回复可用的 msg_seq
 
 
 @dataclass
@@ -533,6 +540,27 @@ class ChatHandler:
         except asyncio.CancelledError:
             return
         if exc is not None:
+            # 异常中断时也要收尾流式消息并写入上下文，避免留下空消息或失忆
+            if state.close_callback is not None:
+                async def finalize_crashed() -> None:
+                    with contextlib.suppress(Exception):
+                        await state.close_callback()
+                    if not state.context_written and state.history_text:
+                        self._contexts.append_turn(
+                            key,
+                            state.history_text,
+                            state.answer or "（本次回复异常中断）",
+                        )
+                        state.context_written = True
+
+                asyncio.create_task(finalize_crashed())
+            elif not state.context_written and state.history_text:
+                self._contexts.append_turn(
+                    key,
+                    state.history_text,
+                    state.answer or "（本次回复异常中断）",
+                )
+                state.context_written = True
             logger.error("处理消息失败：%s", key, exc_info=exc)
 
     async def _cancel_current(self, event: MessageEvent) -> None:
@@ -552,27 +580,47 @@ class ChatHandler:
             *(state.task for state in states if state.task is not None),
             return_exceptions=True,
         )
-        partial = ""
-        streamed = False
         for state in states:
-            if state.streaming:
-                streamed = True
-            if len(state.partial) > len(partial):
-                partial = state.partial
+            if state.close_callback is not None:
+                with contextlib.suppress(Exception):
+                    await state.close_callback()
+        winner = max(states, key=lambda item: (len(item.answer), len(item.partial)))
+        partial = winner.partial
+        streamed = any(state.streaming for state in states)
+        # 取消也要写入上下文，避免模型“失忆”；只记录同一轮已下发的部分
+        if not winner.context_written and winner.history_text:
+            self._contexts.append_turn(
+                key,
+                winner.history_text,
+                winner.answer or "（用户取消了本次回复）",
+            )
+            winner.context_written = True
+        max_replies = (
+            MAX_CHUNKS if event.kind == "group" else MAX_C2C_PASSIVE_REPLIES
+        )
+        start_seq = max(1, winner.next_seq)
+        remaining_slots = max_replies - start_seq + 1
+        if remaining_slots <= 0:
+            logger.warning("被动回复次数已用完，无法发送取消提示：%s", event.msg_id)
+            return
         if partial and not streamed:
             # 给取消结果预留空间，和部分内容合并成一次回复，避免占用额外被动次数
-            max_chunks = (
-                MAX_CHUNKS if event.kind == "group" else MAX_C2C_PASSIVE_REPLIES
+            cap = max(
+                200,
+                self._config.max_reply_chars * max(1, remaining_slots - 1),
             )
-            cap = max(200, self._config.max_reply_chars * max(1, max_chunks - 1))
             if len(partial) > cap:
                 partial = partial[:cap].rstrip() + "…"
-            await self._reply(event, partial + "\n\n已取消当前会话的任务。")
-        elif streamed:
-            # 流式消息已占用第 1 条回复，取消结果从第 2 条开始
-            await self._reply(event, "已取消当前会话的任务。", start_seq=2)
+            await self._reply(
+                event,
+                partial + "\n\n已取消当前会话的任务。",
+                start_seq=start_seq,
+            )
         else:
-            await self._reply(event, "已取消当前会话的任务。")
+            # 流式消息或已发文件占用的序号之后继续，避免 msg_seq 重复
+            await self._reply(
+                event, "已取消当前会话的任务。", start_seq=start_seq
+            )
 
     async def _handle_event(self, event: MessageEvent, state: RunState | None = None) -> None:
         key = event.context_key
@@ -755,6 +803,8 @@ class ChatHandler:
         history_text = self._history_text(
             text, len(images), len(doc_blocks), voice_texts
         )
+        if state is not None:
+            state.history_text = history_text
 
         thinking = await self._preferences.get(key, "thinking")
         thinking_enabled, reasoning_effort = self._thinking_params(thinking)
@@ -837,6 +887,8 @@ class ChatHandler:
                 self._contexts.append_turn(
                     key, history_text, answer, max_tokens=context_limit
                 )
+                if state is not None:
+                    state.context_written = True
             return
 
         # 群聊不支持流式，走普通分条回复；工作空间与沙箱按群共享
@@ -1433,14 +1485,16 @@ class ChatHandler:
         stream_started_at = 0.0
         stream_seq = 1  # 当前流式消息占用的被动回复序号
         stream_count = 0  # 实际创建过的流式消息条数（用于控制台被动序号记账）
-        stream_prefix_len = 0  # body 中已在之前流式消息里展示过的长度
+        base_len = 0  # body 中已在关闭的流式消息里确认送达的长度
+        sent_len = 0  # body 中已确认送达的总长度（含当前流式消息）
+        answer_spans: list[tuple[int, int]] = []  # body 中属于正文的区间
         index = 0
         last_flush = 0.0
-        last_sent_body = ""
         llm_failed = False
         rounds_exhausted = False
         output_cut = False
         push_lock = asyncio.Lock()
+        flush_lock = asyncio.Lock()  # 串行化整个 flush，避免并发换流/关闭
 
         reasoning_text = ""
         thinking_chars = 0
@@ -1474,14 +1528,42 @@ class ChatHandler:
                 if run_state is not None:
                     run_state.partial = body
 
-        async def push(content: str) -> None:
+        def sent_answer_text() -> str:
+            """按实际送达的 body 长度，截出已下发的正文（不含思考/过程标记）。"""
+            delivered = 0
+            for start, length in answer_spans:
+                end = start + length
+                if sent_len >= end:
+                    delivered += length
+                elif sent_len > start:
+                    delivered += sent_len - start
+                    break
+                else:
+                    break
+            return answer[:delivered]
+
+        async def push(part: str) -> None:
             nonlocal started, stream_msg_id, index, last_flush, stream_started_at
-            nonlocal stream_count
+            nonlocal stream_count, stream_seq, sent_len, stream_broken
             async with push_lock:
                 first = not started
-                current = 0 if first else index
-                if not first:
+                if first:
+                    if stream_count == 0:
+                        stream_seq = 1
+                    elif reply_seq["next"] <= MAX_C2C_PASSIVE_REPLIES:
+                        stream_seq = reply_seq["next"]
+                        reply_seq["next"] += 1
+                    else:
+                        stream_broken = True
+                        logger.warning(
+                            "被动回复次数不足，无法开启新的流式消息：%s",
+                            event.user_openid,
+                        )
+                        return
+                    current = 0
+                else:
                     # 先分配 index：请求失败也不会复用同一个序号（40111002）
+                    current = index
                     index += 1
                 kwargs = {
                     "input_state": 1,
@@ -1493,7 +1575,7 @@ class ChatHandler:
                 if stream_msg_id:
                     kwargs["stream_msg_id"] = stream_msg_id
                 resp = await self._api.stream_c2c_message(
-                    event.user_openid, content, **kwargs
+                    event.user_openid, STREAM_PREFIX + part, **kwargs
                 )
                 if first:
                     stream_msg_id = str(resp.get("id") or "")
@@ -1507,16 +1589,20 @@ class ChatHandler:
                     index = 1
                     if run_state is not None:
                         run_state.streaming = True
+                        run_state.stream_count = stream_count
+                        run_state.next_seq = reply_seq["next"]
                 last_flush = time.monotonic()
+                sent_len = base_len + len(part)
 
-        async def close_stream(content: str) -> bool:
+        async def close_stream(part: str) -> bool:
             """结束当前流式消息，返回是否成功。"""
+            nonlocal sent_len
             if not started:
                 return True
             try:
                 await self._api.stream_c2c_message(
                     event.user_openid,
-                    STREAM_PREFIX + content,
+                    STREAM_PREFIX + part,
                     input_state=10,
                     index=index,
                     stream_msg_id=stream_msg_id,
@@ -1524,51 +1610,57 @@ class ChatHandler:
                     msg_seq=stream_seq,
                     content_type=content_type,
                 )
+                sent_len = base_len + len(part)
                 return True
             except QQBotAPIError:
                 logger.warning("结束流式消息失败：%s", event.user_openid)
                 return False
 
+        async def cancel_close() -> None:
+            """会话被取消时收尾：关闭仍打开的流式消息并记录已下发正文。"""
+            if started:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(close_stream(body[base_len:]))
+            if run_state is not None:
+                run_state.answer = sent_answer_text()
+
+        if run_state is not None:
+            run_state.close_callback = cancel_close
+
         async def flush(force: bool = False) -> None:
-            nonlocal stream_broken, last_sent_body, started, stream_msg_id
-            nonlocal stream_started_at, stream_prefix_len, stream_seq, index
+            async with flush_lock:
+                await _flush_locked(force)
+
+        async def _flush_locked(force: bool = False) -> None:
+            nonlocal stream_broken, started, stream_msg_id, stream_started_at
+            nonlocal base_len, sent_len, index
             if stream_broken:
                 return
             if started and time.monotonic() - stream_started_at > STREAM_MAX_SECONDS:
-                # 超过单条流式消息的更新时限（QQ 40034020）后，换一条新流式消息继续
-                current = body[stream_prefix_len:]
-                closed = await close_stream(current)
-                stream_prefix_len += len(current if closed else last_sent_body)
+                # 超过单条流式消息的更新时限（QQ 40034020）后结束当前消息
+                part = body[base_len:]
+                await close_stream(part)
+                # 关闭成功则已确认送达 close 的内容；失败则以最后一次成功推送为准
+                base_len = sent_len
                 started = False
                 stream_msg_id = ""
                 stream_started_at = 0.0
                 index = 0
-                last_sent_body = ""
-                if reply_seq["next"] > MAX_C2C_PASSIVE_REPLIES:
-                    stream_broken = True
-                    logger.warning(
-                        "被动回复次数不足，无法开启新的流式消息：%s",
-                        event.user_openid,
-                    )
+                if len(body) <= sent_len:
+                    # 没有新的未送达内容：不要新建空流式消息，等有输出时再建
                     return
-                stream_seq = reply_seq["next"]
-                reply_seq["next"] += 1
-                logger.info(
-                    "流式消息超过 %.0f 秒，开启新的流式消息（seq=%d）：%s",
-                    STREAM_MAX_SECONDS,
-                    stream_seq,
-                    event.user_openid,
-                )
             if started and not force:
-                current = body[stream_prefix_len:]
-                if current == last_sent_body:
+                part = body[base_len:]
+                if base_len + len(part) == sent_len:
                     return
                 if time.monotonic() - last_flush < STREAM_FLUSH_INTERVAL:
                     return
-            content = STREAM_PREFIX + body[stream_prefix_len:]
+            part = body[base_len:]
+            if not started and (not part or len(body) <= sent_len):
+                # 懒创建：没有可下发内容时不创建流式消息，避免留下空消息
+                return
             try:
-                await push(content)
-                last_sent_body = body[stream_prefix_len:]
+                await push(part)
                 if answer:
                     await publish_live("answer", answer[-200:])
             except QQBotAPIError:
@@ -1630,9 +1722,9 @@ class ChatHandler:
                 return
             await flush(force=True)
 
-        # 先建立流式消息：首帧只发零宽前缀，保证后续追加的前缀永远一致
+        # 不预先创建空流式消息：等出现实际内容（正文/思考/过程）时再懒创建，
+        # 否则模型长时间思考或任务被取消时会在 QQ 留下一条空消息。
         await publish_live("thinking", "AI 正在思考…", True)
-        await keep_alive()
 
         round_limit = self._round_limit(unlimited)
         _round = 0
@@ -1686,8 +1778,12 @@ class ChatHandler:
                         if chunk:
                             if in_thinking:
                                 close_thinking()
-                            answer += chunk
+                            start_at = len(body)
                             append_body(chunk)
+                            appended = len(body) - start_at
+                            if appended:
+                                answer += chunk[:appended]
+                                answer_spans.append((start_at, appended))
                         await flush()
             except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
                 llm_failed = True
@@ -1768,6 +1864,8 @@ class ChatHandler:
                         event, tool_name, arguments, reply_seq, unlimited=unlimited
                     )
                 )
+                if run_state is not None:
+                    run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
                 working.append(
                     {
                         "role": "tool",
@@ -1777,6 +1875,7 @@ class ChatHandler:
                 )
             _round += 1
 
+        had_answer = bool(full_answer)
         if not full_answer:
             logger.warning(
                 "模型未产出任何正文，发送兜底提示：%s（已生成 %d 字，正文 %d 字）",
@@ -1788,19 +1887,9 @@ class ChatHandler:
             llm_failed = True
             append_body(fallback, STREAM_SAFE_CHARS)
 
-        # 已下发内容不可修改：剩余内容按实际已发送长度（len(answer)）裁剪，
-        # 并自动重开代码围栏、补表格表头，保证 /继续 单独发出时结构完整。
-        # answer 为空表示没有任何正文被下发（如兜底提示），此时不生成续传。
-        rest_text = (
-            full_answer[len(answer):]
-            if answer and full_answer.startswith(answer)
-            else ""
-        )
-        if rest_text:
-            if markdown_enabled:
-                rest_text = tail_after(answer, rest_text)
-            self._continuations.put(event.context_key, rest_text)
-            self._mark_needs_continue(event.context_key, False)
+        # 正文超过流式安全上限时，剩余部分只能通过 /继续 获取，先补提示。
+        # 是否真正需要续传，最终仍以实际送达长度重算。
+        if had_answer and len(full_answer) > len(answer):
             append_body(CONTINUE_HINT, STREAM_SAFE_CHARS)
         elif output_cut:
             self._mark_needs_continue(event.context_key, True)
@@ -1815,73 +1904,64 @@ class ChatHandler:
             append_body(FALLBACK_REPLY, STREAM_SAFE_CHARS)
             llm_failed = True
 
-        if started and stream_broken:
-            # 流式消息已不可更新（被拒绝），把还没下发的内容用普通消息补发
-            tail = body[stream_prefix_len + len(last_sent_body):]
-            sent = 0
-            if tail:
-                sent, _ = await self._reply(
-                    event,
-                    tail,
-                    start_seq=reply_seq["next"],
-                    markdown=markdown_enabled,
-                    record=False,
-                )
-            console = getattr(self, "_console", None)
-            if console is not None:
-                # 流式消息 + 普通消息一次性记账，避免重复气泡与序号偏差
-                await console.record_outbound(
-                    event,
-                    full_answer or body,
-                    replies=max(1, stream_count) + sent,
-                )
-        elif started:
-            if await close_stream(body[stream_prefix_len:]):
-                console = getattr(self, "_console", None)
-                if console is not None:
-                    await console.record_outbound(
-                        event, full_answer, replies=max(1, stream_count)
-                    )
-            else:
-                tail = body[stream_prefix_len + len(last_sent_body):]
-                sent = 0
-                if tail:
-                    sent, _ = await self._reply(
-                        event,
-                        tail,
-                        start_seq=reply_seq["next"],
-                        markdown=markdown_enabled,
-                        record=False,
-                    )
-                console = getattr(self, "_console", None)
-                if console is not None:
-                    await console.record_outbound(
-                        event,
-                        full_answer or body,
-                        replies=max(1, stream_count) + sent,
-                    )
-        elif stream_prefix_len:
-            # 之前的流式消息都已正常结束，只补发最后一段
-            remaining = body[stream_prefix_len:]
-            sent = 0
-            if remaining:
-                sent, _ = await self._reply(
-                    event,
-                    remaining,
-                    start_seq=reply_seq["next"],
-                    markdown=markdown_enabled,
-                    record=False,
-                )
-            console = getattr(self, "_console", None)
-            if console is not None:
-                await console.record_outbound(
-                    event,
-                    full_answer or body,
-                    replies=max(1, stream_count) + sent,
-                )
+        async def send_tail() -> int:
+            """把尚未送达的 body 用普通消息补发，返回实际发送的分片数。"""
+            nonlocal sent_len
+            tail = body[sent_len:]
+            if not tail:
+                return 0
+            chunks, unsent = await self._reply(
+                event,
+                tail,
+                start_seq=1 if stream_count == 0 else reply_seq["next"],
+                markdown=markdown_enabled,
+                record=False,
+            )
+            if chunks:
+                delivered = max(0, len(tail) - len(unsent))
+                sent_len = min(len(body), sent_len + delivered)
+            return chunks
+
+        if run_state is not None:
+            run_state.answer = sent_answer_text()
+
+        sent_chunks = 0
+        if started and not stream_broken:
+            if not await close_stream(body[base_len:]):
+                sent_chunks = await send_tail()
         else:
-            # 没有成功创建过流式消息，用普通消息兜底（不带流式零宽前缀）
-            await self._reply(event, body, markdown=markdown_enabled)
+            # 流式不可用，或当前没有打开的流式消息：补发剩余内容
+            sent_chunks = await send_tail()
+
+        console = getattr(self, "_console", None)
+        replies = max(1, stream_count) + sent_chunks if (stream_count or sent_chunks) else 0
+        if console is not None and replies:
+            # 流式消息 + 普通消息一次性记账，避免重复气泡与序号偏差
+            await console.record_outbound(
+                event, full_answer or body, replies=replies
+            )
+
+        # 最终以实际送达长度计算续传，避免把已发出内容再次 /继续
+        final_sent = sent_answer_text()
+        if had_answer:
+            if final_sent and full_answer.startswith(final_sent):
+                rest_after = full_answer[len(final_sent):]
+            elif not final_sent:
+                rest_after = full_answer
+            else:
+                rest_after = ""
+        else:
+            rest_after = ""
+        if rest_after:
+            if markdown_enabled:
+                rest_after = tail_after(final_sent, rest_after)
+            self._continuations.put(event.context_key, rest_after)
+            self._mark_needs_continue(event.context_key, False)
+        elif output_cut:
+            self._mark_needs_continue(event.context_key, True)
+
+        if run_state is not None:
+            run_state.answer = sent_answer_text()
 
         ok = not (llm_failed or rounds_exhausted)
         return full_answer, ok
@@ -2447,6 +2527,7 @@ class ChatHandler:
                 reasoning_text += state.reasoning_content
             if run_state is not None and answer:
                 run_state.partial = answer
+                run_state.answer = answer
             await self._charge_usage(key, usage, unlimited=unlimited)
             if not state.tool_calls:
                 if state.finish_reason == "length":
@@ -2498,6 +2579,8 @@ class ChatHandler:
                 result = await self._run_tool(
                     event, tool_name, arguments, reply_seq, unlimited=unlimited
                 )
+                if run_state is not None and reply_seq is not None:
+                    run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
                 working.append(
                     {
                         "role": "tool",
@@ -2531,15 +2614,21 @@ class ChatHandler:
             max_tokens=context_tokens or self._config.admin_context_tokens,
         )
         if run_state is not None:
+            run_state.context_written = True
+            run_state.answer = answer
             # 正在发送最终回复，避免取消时重复补发同一段内容
             run_state.partial = ""
         seq = reply_seq["next"] if reply_seq else 1
+        if run_state is not None:
+            run_state.next_seq = max(run_state.next_seq, seq)
         if notice:
             # 非流式：用一条消息先发思考与工具调用，再发正文
             await self._reply(event, notice, start_seq=seq)
             seq += 1
             if reply_seq is not None:
                 reply_seq["next"] = seq
+            if run_state is not None:
+                run_state.next_seq = max(run_state.next_seq, seq)
         _sent, rest = await self._reply(
             event,
             answer,
@@ -2656,13 +2745,19 @@ class ChatHandler:
             except QQBotAPIError:
                 if not markdown:
                     logger.exception("发送回复失败：%s", event.msg_id)
-                    return sent, rest
+                    unsent = "\n".join(chunks[offset:])
+                    if rest:
+                        unsent = f"{unsent}\n{rest}" if unsent else rest
+                    return sent, unsent
                 logger.warning("Markdown 发送失败，回退纯文本：%s", event.msg_id)
                 try:
                     await send_chunk(False)
                 except QQBotAPIError:
                     logger.exception("发送回复失败：%s", event.msg_id)
-                    return sent, rest
+                    unsent = "\n".join(chunks[offset:])
+                    if rest:
+                        unsent = f"{unsent}\n{rest}" if unsent else rest
+                    return sent, unsent
             sent += 1
 
             if offset < len(chunks) - 1:
