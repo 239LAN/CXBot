@@ -77,6 +77,32 @@ TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "show_file",
+            "description": (
+                "把私有空间中的文本文件内容直接展示给用户（追加到回复里，"
+                "不是只给自己看）。可用 start_line / end_line 指定行范围（从 1 开始，"
+                "包含结束行）。展示后不要再重复粘贴同一段内容；文件较长时请分批指定行数展示。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件相对路径，例如 notes/todo.md"},
+                    "start_line": {
+                        "type": "integer",
+                        "description": "起始行号（含），从 1 开始，可省略",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "结束行号（含），可省略",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_file",
             "description": "创建或整体覆盖私有空间中的文本文件，目录不存在会自动创建。需要长期记住的信息写入默认记忆文件 MEMORY.md。内容超过约 2000 字时，先写入开头，再用 append_file 分段追加，避免单次参数过长被截断。",
             "parameters": {
@@ -342,6 +368,14 @@ class WorkspaceTools:
         except Exception as exc:
             logger.exception("工具执行异常：%s", name)
             return f"工具执行异常：{exc}"
+
+    async def show_for_display(self, user_openid: str, arguments: str) -> str:
+        """读取文件内容用于直接展示给用户；参数错误时抛出 ToolError。"""
+        args = json.loads(arguments or "{}")
+        if not isinstance(args, dict):
+            raise ToolError("参数必须是 JSON 对象")
+        root = self._root(user_openid)
+        return await asyncio.to_thread(self._tool_show_file, root, **args)
 
     # ---------- 内部工具实现 ----------
 
@@ -658,6 +692,53 @@ class WorkspaceTools:
         result = "\n".join(numbered)
         if truncated:
             result += "\n…（内容超过 64KB，已截断）"
+        return result
+
+    def _tool_show_file(
+        self,
+        root: Path,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+        """读取要直接展示给用户的文件正文（不加行号）。"""
+        if start_line is None and end_line is None:
+            return self._tool_read_file(root, path)
+
+        target = self._resolve(root, path)
+        if not target.is_file():
+            raise ToolError(f"文件不存在：{path}")
+        self._touch(root, target)
+
+        start = self._line_no(start_line, "start_line", 1)
+        end = self._line_no(end_line, "end_line", None)
+        if end is not None and end < start:
+            raise ToolError("end_line 不能小于 start_line")
+
+        lines: list[str] = []
+        chars = 0
+        truncated = False
+        try:
+            with target.open("r", encoding="utf-8") as handle:
+                for number, line in enumerate(handle, 1):
+                    if number < start:
+                        continue
+                    if end is not None and number > end:
+                        break
+                    text = line.rstrip("\n")
+                    if chars + len(text) + 1 > MAX_READ_BYTES:
+                        truncated = True
+                        break
+                    lines.append(text)
+                    chars += len(text) + 1
+        except UnicodeDecodeError:
+            raise ToolError("不是 UTF-8 文本文件，暂不支持读取二进制内容")
+
+        if not lines:
+            return "指定行范围没有内容。"
+        result = "\n".join(lines)
+        if truncated:
+            result += "\n…（内容超过 64KB，已截断，请缩小行范围）"
         return result
 
     def _tool_replace_lines(

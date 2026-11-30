@@ -57,6 +57,8 @@ from services.workspace import MEMORY_FILE, ToolError, WorkspaceTools
 logger = logging.getLogger(__name__)
 
 WEB_TOOL_NAMES = {"web_search", "web_fetch"}
+SHOW_FILE_TOOL = "show_file"
+SHOW_FILE_DONE = "已把文件内容直接展示给用户，请不要重复粘贴这段内容。"
 ATTACHMENT_DOWNLOAD_TIMEOUT = 20.0
 
 RESET_COMMANDS = {"/reset", "/clear", "重置上下文", "清空上下文"}
@@ -162,8 +164,8 @@ def _tool_arg(arguments: str, key: str) -> str:
     return str(args.get(key) or "").strip()
 
 
-MEMORY_READ_LABEL = "读取了记忆"
-MEMORY_WRITE_LABEL = "修改了记忆"
+MEMORY_READ_LABEL = "读取记忆"
+MEMORY_WRITE_LABEL = "修改记忆"
 MEMORY_WRITE_TOOLS = {
     "write_file",
     "append_file",
@@ -220,36 +222,38 @@ class ProgressTracker:
         memory = _memory_label(name, arguments)
         if memory:
             item = ProgressItem(memory)
+        elif name == "show_file":
+            item = ProgressItem(f"展示文件{_short(path or '文件', 60)}")
         elif name == "read_file":
-            item = ProgressItem(f"已阅读文档{_short(path or '文件', 60)}")
+            item = ProgressItem(f"阅读文档{_short(path or '文件', 60)}")
         elif name == "run_command":
             item = ProgressItem(
-                "执行了" + _short(_tool_arg(arguments, "command") or "命令", 80)
+                "执行" + _short(_tool_arg(arguments, "command") or "命令", 80)
             )
         elif name == "write_file":
-            item = ProgressItem(f"已创建文档{_short(path or '文件', 60)}")
+            item = ProgressItem(f"创建文档{_short(path or '文件', 60)}")
         elif name in {"append_file", "edit_file", "replace_lines"}:
-            item = ProgressItem(f"已编辑文档{_short(path or '文件', 60)}")
+            item = ProgressItem(f"编辑文档{_short(path or '文件', 60)}")
         elif name in {"copy_path", "rename_path"}:
-            item = ProgressItem(f"已编辑文档{_short(new_path or path or '文件', 60)}")
+            item = ProgressItem(f"编辑文档{_short(new_path or path or '文件', 60)}")
         elif name in {"delete_file", "delete_dir"}:
-            item = ProgressItem(f"已删除{_short(path or '文件', 60)}")
+            item = ProgressItem(f"删除{_short(path or '文件', 60)}")
         elif name == "create_dir":
-            item = ProgressItem(f"已创建目录{_short(path or '目录', 60)}")
+            item = ProgressItem(f"创建目录{_short(path or '目录', 60)}")
         elif name == "list_files":
-            item = ProgressItem("查看了文件列表")
+            item = ProgressItem("查看文件列表")
         elif name == "workspace_usage":
-            item = ProgressItem("查看了空间占用")
+            item = ProgressItem("查看空间占用")
         elif name == "web_search":
-            item = ProgressItem(f"已搜索“{_short(_tool_arg(arguments, 'query'), 40)}”")
+            item = ProgressItem(f"搜索“{_short(_tool_arg(arguments, 'query'), 40)}”")
         elif name == "web_fetch":
-            item = ProgressItem(f"抓取了网页：{_short(_tool_arg(arguments, 'url'), 60)}")
+            item = ProgressItem(f"抓取网页：{_short(_tool_arg(arguments, 'url'), 60)}")
         elif name == "save_attachment":
-            item = ProgressItem("保存了附件")
+            item = ProgressItem("保存附件")
         elif name == "send_file":
-            item = ProgressItem(f"发送了文件：{_short(path, 40)}")
+            item = ProgressItem(f"发送文件：{_short(path, 40)}")
         else:
-            item = ProgressItem(f"调用了 {name}")
+            item = ProgressItem(f"调用 {name}")
         self.items.append(item)
         self._last = item
 
@@ -1542,6 +1546,49 @@ class ChatHandler:
                     break
             return answer[:delivered]
 
+        def append_answer_text(text: str) -> int:
+            """把工具产出的正文（如展示的文件内容）追加到回复中，计入送达与续传。"""
+            nonlocal full_answer, answer
+            if not text:
+                return 0
+            start_at = len(body)
+            append_body(text)
+            appended = len(body) - start_at
+            if not appended:
+                return 0
+            part = text[:appended]
+            if len(full_answer) < MAX_FULL_ANSWER_CHARS:
+                room = MAX_FULL_ANSWER_CHARS - len(full_answer)
+                full_answer += part[:room]
+            answer += part
+            answer_spans.append((start_at, appended))
+            return appended
+
+        async def show_file_to_user(arguments: str) -> str:
+            """执行 show_file：把文件内容直接追加到回复正文，并返回给模型的提示。"""
+            try:
+                content = await self._workspace.show_for_display(
+                    self._workspace_key(event), arguments
+                )
+            except (json.JSONDecodeError, ToolError, TypeError) as exc:
+                return f"工具执行失败：{exc}"
+            except Exception:
+                logger.exception("展示文件失败：%s", event.user_openid)
+                return "工具执行异常，请换一种方式重试。"
+            name = _short(_tool_arg(arguments, "path") or "文件", 80)
+            sep = "" if not body or body.endswith("\n") else "\n"
+            display = f"{sep}[向用户展示文件{name}]\n{content}\n[文件内容结束]\n"
+            added = append_answer_text(display)
+            if added <= 0:
+                return "展示失败：回复长度已达上限，请缩小行范围后重试。"
+            await flush(force=True)
+            if added < len(display):
+                return (
+                    "只展示了文件内容的一部分（回复长度已达上限）。"
+                    "剩余部分请用更小的行范围在后续回复中继续展示，不要重复已展示内容。"
+                )
+            return SHOW_FILE_DONE
+
         async def push(part: str) -> None:
             nonlocal started, stream_msg_id, index, last_flush, stream_started_at
             nonlocal stream_count, stream_seq, sent_len, stream_broken
@@ -1859,11 +1906,20 @@ class ChatHandler:
                         sep = "" if not body or body.endswith("\n") else "\n"
                         append_body(f"{sep}[{_short(label, 60)}]\n")
                     await flush(force=True)
-                result = await run_tool_with_heartbeat(
-                    self._run_tool(
-                        event, tool_name, arguments, reply_seq, unlimited=unlimited
+                if tool_name == SHOW_FILE_TOOL:
+                    result = await run_tool_with_heartbeat(
+                        show_file_to_user(arguments)
                     )
-                )
+                else:
+                    result = await run_tool_with_heartbeat(
+                        self._run_tool(
+                            event,
+                            tool_name,
+                            arguments,
+                            reply_seq,
+                            unlimited=unlimited,
+                        )
+                    )
                 if run_state is not None:
                     run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
                 working.append(
@@ -2045,6 +2101,23 @@ class ChatHandler:
     @staticmethod
     def _workspace_key(event: MessageEvent) -> str:
         return event.context_key if event.kind == "group" else event.user_openid
+
+    async def _show_file_for_text(
+        self, event: MessageEvent, arguments: str, display_parts: list[str]
+    ) -> str:
+        """非流式回复中的 show_file：收集展示内容，稍后拼接到最终回复。"""
+        try:
+            content = await self._workspace.show_for_display(
+                self._workspace_key(event), arguments
+            )
+        except (json.JSONDecodeError, ToolError, TypeError) as exc:
+            return f"工具执行失败：{exc}"
+        except Exception:
+            logger.exception("展示文件失败：%s", event.user_openid)
+            return "工具执行异常，请换一种方式重试。"
+        name = _short(_tool_arg(arguments, "path") or "文件", 80)
+        display_parts.append(f"[向用户展示文件{name}]\n{content}\n[文件内容结束]")
+        return SHOW_FILE_DONE
 
     def _workspace_quota(self, event: MessageEvent) -> int | None:
         if event.kind == "c2c" and self._admins.is_admin(event.user_openid):
@@ -2503,6 +2576,7 @@ class ChatHandler:
         started_at = time.monotonic()
         progress = None if progress_mode == "off" else ProgressTracker()
         reasoning_text = ""
+        display_parts: list[str] = []
 
         round_limit = self._round_limit(unlimited)
         _round = 0
@@ -2576,9 +2650,14 @@ class ChatHandler:
                     progress.record(tool_name, arguments)
                     if console is not None:
                         await console.publish(key, "tool", progress.render())
-                result = await self._run_tool(
-                    event, tool_name, arguments, reply_seq, unlimited=unlimited
-                )
+                if tool_name == SHOW_FILE_TOOL:
+                    result = await self._show_file_for_text(
+                        event, arguments, display_parts
+                    )
+                else:
+                    result = await self._run_tool(
+                        event, tool_name, arguments, reply_seq, unlimited=unlimited
+                    )
                 if run_state is not None and reply_seq is not None:
                     run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
                 working.append(
@@ -2590,6 +2669,9 @@ class ChatHandler:
                 )
             _round += 1
 
+        if display_parts:
+            display = "\n\n".join(display_parts)
+            answer = f"{answer}\n\n{display}" if answer else display
         if not answer:
             answer = fallback
         notice_parts: list[str] = []
