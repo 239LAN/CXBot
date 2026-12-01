@@ -1492,6 +1492,8 @@ class ChatHandler:
         base_len = 0  # body 中已在关闭的流式消息里确认送达的长度
         sent_len = 0  # body 中已确认送达的总长度（含当前流式消息）
         answer_spans: list[tuple[int, int]] = []  # body 中属于正文的区间
+        delivered_answer_len = 0  # 已随关闭的流式消息送达的正文长度
+        skipped_parts: list[str] = []  # 当缓冲满时暂存、等换流后继续下发的正文
         index = 0
         last_flush = 0.0
         llm_failed = False
@@ -1532,8 +1534,8 @@ class ChatHandler:
                 if run_state is not None:
                     run_state.partial = body
 
-        def sent_answer_text() -> str:
-            """按实际送达的 body 长度，截出已下发的正文（不含思考/过程标记）。"""
+        def segment_delivered_len() -> int:
+            """当前正文缓冲区中已送达的正文长度（不含思考/过程标记）。"""
             delivered = 0
             for start, length in answer_spans:
                 end = start + length
@@ -1544,7 +1546,11 @@ class ChatHandler:
                     break
                 else:
                     break
-            return answer[:delivered]
+            return delivered
+
+        def sent_answer_text() -> str:
+            """按实际送达长度，截出已下发的正文（跨多条流式消息累计）。"""
+            return answer[: delivered_answer_len + segment_delivered_len()]
 
         def append_answer_text(text: str) -> int:
             """把工具产出的正文（如展示的文件内容）追加到回复中，计入送达与续传。"""
@@ -1562,6 +1568,9 @@ class ChatHandler:
                 full_answer += part[:room]
             answer += part
             answer_spans.append((start_at, appended))
+            if appended < len(text):
+                # 缓冲已满，剩余内容等换流后继续下发，避免被静默丢弃
+                skipped_parts.append(text[appended:])
             return appended
 
         async def show_file_to_user(arguments: str) -> str:
@@ -1597,7 +1606,8 @@ class ChatHandler:
                 if first:
                     if stream_count == 0:
                         stream_seq = 1
-                    elif reply_seq["next"] <= MAX_C2C_PASSIVE_REPLIES:
+                    elif reply_seq["next"] < MAX_C2C_PASSIVE_REPLIES:
+                        # 预留最后一个被动回复序号，用于流式失败时补发剩余内容
                         stream_seq = reply_seq["next"]
                         reply_seq["next"] += 1
                     else:
@@ -1680,21 +1690,44 @@ class ChatHandler:
 
         async def _flush_locked(force: bool = False) -> None:
             nonlocal stream_broken, started, stream_msg_id, stream_started_at
-            nonlocal base_len, sent_len, index
+            nonlocal base_len, sent_len, index, body, delivered_answer_len, answer
             if stream_broken:
                 return
             if started and time.monotonic() - stream_started_at > STREAM_MAX_SECONDS:
                 # 超过单条流式消息的更新时限（QQ 40034020）后结束当前消息
                 part = body[base_len:]
-                await close_stream(part)
-                # 关闭成功则已确认送达 close 的内容；失败则以最后一次成功推送为准
-                base_len = sent_len
+                closed = await close_stream(part)
+                if closed:
+                    # 当前缓冲区已全部送达，结算正文并清空缓冲，
+                    # 把因缓冲满暂存的内容接回新缓冲，让任务后续内容能继续下发，
+                    # 而不是因长度上限被静默丢进 /继续。
+                    delivered_answer_len += segment_delivered_len()
+                    base_len = 0
+                    sent_len = 0
+                    body = ""
+                    answer_spans.clear()
+                    carried = "".join(skipped_parts)
+                    skipped_parts.clear()
+                    if carried:
+                        take = carried[:body_limit]
+                        body = take
+                        answer += take
+                        answer_spans.append((0, len(take)))
+                        if len(carried) > len(take):
+                            skipped_parts.append(carried[len(take):])
+                    if run_state is not None:
+                        run_state.partial = body
+                else:
+                    # 关闭失败：以最后一次成功推送为准，保留未送达内容
+                    base_len = sent_len
                 started = False
                 stream_msg_id = ""
                 stream_started_at = 0.0
                 index = 0
+                if closed:
+                    # 懒创建：等有新内容时再开新的流式消息
+                    return
                 if len(body) <= sent_len:
-                    # 没有新的未送达内容：不要新建空流式消息，等有输出时再建
                     return
             if started and not force:
                 part = body[base_len:]
@@ -1831,6 +1864,9 @@ class ChatHandler:
                             if appended:
                                 answer += chunk[:appended]
                                 answer_spans.append((start_at, appended))
+                        if len(chunk) < len(delta):
+                            # 缓冲已满，剩余内容等换流后继续下发
+                            skipped_parts.append(delta[len(chunk):])
                         await flush()
             except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
                 llm_failed = True
