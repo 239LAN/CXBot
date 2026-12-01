@@ -78,6 +78,9 @@ SETTINGS_COMMANDS = {
     "/长度",
     "/context",
     "/上下文",
+    "/model",
+    "/模型",
+    "/切换模型",
 }
 MAX_CHUNKS = 5  # 群聊/回退消息被动回复同一个 msg_id 最多 5 条
 CHUNK_INTERVAL = 0.25
@@ -820,6 +823,7 @@ class ChatHandler:
             await self._preferences.get(key, "reasoning") == "on"
         )
         markdown_on = await self._preferences.get(key, "markdown") != "off"
+        model_id = await self._preferences.get(key, "model")
 
         if event.kind == "c2c":
             c2c_tools = self._tool_schemas()
@@ -843,6 +847,7 @@ class ChatHandler:
                         progress_mode=progress_mode,
                         thinking_display=thinking_display,
                         run_state=state,
+                        model_id=model_id,
                     )
                 finally:
                     if console is not None:
@@ -862,6 +867,7 @@ class ChatHandler:
                     thinking_display=thinking_display,
                     markdown_enabled=markdown_on,
                     run_state=state,
+                    model_id=model_id,
                 )
             except QQBotAPIError:
                 logger.exception("流式回复不可用，回退普通消息")
@@ -882,6 +888,7 @@ class ChatHandler:
                     progress_mode=progress_mode,
                     thinking_display=thinking_display,
                     run_state=state,
+                    model_id=model_id,
                 )
                 return
             finally:
@@ -915,6 +922,7 @@ class ChatHandler:
                 progress_mode=progress_mode,
                 thinking_display=thinking_display,
                 run_state=state,
+                model_id=model_id,
             )
         finally:
             if console is not None:
@@ -975,6 +983,7 @@ class ChatHandler:
             return
 
         context_key = f"group:{group_openid}"
+        model_id = await self._preferences.get(context_key, "model")
         try:
             context_limit = await self._context_limit(context_key, False)
             history = self._contexts.load(context_key, max_tokens=context_limit)
@@ -984,6 +993,7 @@ class ChatHandler:
                 max_tokens=GROUP_EVENT_MAX_TOKENS,
                 thinking_enabled=False,
                 system_suffix=system_suffix,
+                preferred_model=model_id,
             )
         except Exception:
             logger.exception("群事件内容生成失败：%s %s", event_type, group_openid)
@@ -1049,6 +1059,7 @@ class ChatHandler:
         )
         thinking_display = await self._preferences.get(key, "reasoning") == "on"
         markdown_on = await self._preferences.get(key, "markdown") != "off"
+        model_id = await self._preferences.get(key, "model")
         self._mark_needs_continue(key, False)
         console = getattr(self, "_console", None)
 
@@ -1069,6 +1080,7 @@ class ChatHandler:
                     markdown_enabled=markdown_on,
                     run_state=state,
                     fallback=CONTINUE_EMPTY,
+                    model_id=model_id,
                 )
             except QQBotAPIError:
                 await self._text_reply(
@@ -1089,6 +1101,7 @@ class ChatHandler:
                     thinking_display=thinking_display,
                     run_state=state,
                     fallback=CONTINUE_EMPTY,
+                    model_id=model_id,
                 )
                 return
             finally:
@@ -1120,6 +1133,7 @@ class ChatHandler:
                 thinking_display=thinking_display,
                 run_state=state,
                 fallback=CONTINUE_EMPTY,
+                model_id=model_id,
             )
         finally:
             if console is not None:
@@ -1467,6 +1481,7 @@ class ChatHandler:
         markdown_enabled: bool = True,
         run_state: RunState | None = None,
         fallback: str = FALLBACK_REPLY,
+        model_id: str | None = None,
     ) -> tuple[str, bool]:
         """单聊流式回复，支持多轮工具调用、过程展示与断点续传。"""
         working = list(messages)
@@ -1822,6 +1837,7 @@ class ChatHandler:
                         reasoning_effort=reasoning_effort,
                         system_suffix=system_suffix,
                         on_reasoning=on_reasoning if thinking_display else None,
+                        preferred_model=model_id,
                     )
                 ) as stream:
                     iterator = stream.__aiter__()
@@ -2599,6 +2615,7 @@ class ChatHandler:
         progress_mode: str = "off",
         thinking_display: bool = False,
         fallback: str = FALLBACK_REPLY,
+        model_id: str | None = None,
     ) -> None:
         """群聊与流式兜底：非流式回复，支持网页搜索/抓取工具。"""
         working = list(messages)
@@ -2627,6 +2644,7 @@ class ChatHandler:
                     thinking_enabled=thinking_enabled,
                     reasoning_effort=reasoning_effort,
                     system_suffix=system_suffix,
+                    preferred_model=model_id,
                 )
             except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
                 logger.exception("生成回复失败：%s", key)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 
 import aiohttp
 
-from config import Config
+from config import Config, LLMProfile
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +51,35 @@ class DeepSeekClient:
         # 流式响应可能持续较久，只限制连接与两次读之间的间隔
         self._stream_timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=120)
 
+    def _profiles(self) -> list[LLMProfile]:
+        profiles = getattr(self._config, "llm_profiles", None) or []
+        if profiles:
+            return list(profiles)
+        return [
+            LLMProfile(
+                id="cxai",
+                label="默认模型",
+                base_url=self._config.deepseek_base_url,
+                api_key=self._config.deepseek_api_key,
+                model=self._config.deepseek_model,
+                rate=1.0,
+                thinking=self._config.deepseek_thinking_enabled,
+            )
+        ]
+
+    def _attempt_order(self, preferred: str | None) -> list[LLMProfile]:
+        """首选模型排在最前，其余按价格倍率从低到高依次兜底。"""
+        profiles = self._profiles()
+        selected = next((item for item in profiles if item.id == preferred), None)
+        others = sorted(
+            (item for item in profiles if item is not selected),
+            key=lambda item: item.rate,
+        )
+        return ([selected] if selected else []) + others
+
     def _build_payload(
         self,
+        profile: LLMProfile,
         history: list[dict],
         *,
         stream: bool,
@@ -76,7 +104,7 @@ class DeepSeekClient:
                     effective_max, self._config.deepseek_tool_max_tokens
                 )
         payload: dict = {
-            "model": self._config.deepseek_model,
+            "model": profile.model,
             "messages": messages,
             "stream": stream,
             "max_tokens": effective_max,
@@ -85,18 +113,19 @@ class DeepSeekClient:
         if stream:
             # 让 API 在最后一个 chunk 返回真实 token 用量，用于计费
             payload["stream_options"] = {"include_usage": True}
-        thinking = (
-            self._config.deepseek_thinking_enabled
-            if thinking_enabled is None
-            else thinking_enabled
-        )
-        if thinking:
-            payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = (
-                reasoning_effort or self._config.deepseek_reasoning_effort
+        if profile.thinking:
+            thinking = (
+                self._config.deepseek_thinking_enabled
+                if thinking_enabled is None
+                else thinking_enabled
             )
-        else:
-            payload["thinking"] = {"type": "disabled"}
+            if thinking:
+                payload["thinking"] = {"type": "enabled"}
+                payload["reasoning_effort"] = (
+                    reasoning_effort or self._config.deepseek_reasoning_effort
+                )
+            else:
+                payload["thinking"] = {"type": "disabled"}
         if tools:
             payload["tools"] = tools
         return payload
@@ -110,9 +139,9 @@ class DeepSeekClient:
         """上游 5xx、限流与请求超时属于可重试的临时故障。"""
         return status >= 500 or status in (408, 429)
 
-    def _headers(self, attempt: int = 0) -> dict:
+    def _headers(self, profile: LLMProfile, attempt: int = 0) -> dict:
         headers = {
-            "Authorization": f"Bearer {self._config.deepseek_api_key}",
+            "Authorization": f"Bearer {profile.api_key}",
             "Content-Type": "application/json",
         }
         ua = _RETRY_USER_AGENTS[attempt % len(_RETRY_USER_AGENTS)]
@@ -120,9 +149,9 @@ class DeepSeekClient:
             headers["User-Agent"] = ua
         return headers
 
-    @property
-    def _url(self) -> str:
-        return f"{self._config.deepseek_base_url}/chat/completions"
+    @staticmethod
+    def _url(profile: LLMProfile) -> str:
+        return f"{profile.base_url}/chat/completions"
 
     async def chat(
         self,
@@ -134,6 +163,45 @@ class DeepSeekClient:
         thinking_enabled: bool | None = None,
         reasoning_effort: str | None = None,
         system_suffix: str = "",
+        preferred_model: str | None = None,
+    ) -> tuple[str, dict]:
+        """非流式对话；首选模型失败时按价格从低到高依次尝试其他模型。"""
+        errors: list[str] = []
+        order = self._attempt_order(preferred_model)
+        for index, profile in enumerate(order):
+            try:
+                return await self._chat_once(
+                    profile,
+                    history,
+                    tools=tools,
+                    state=state,
+                    max_tokens=max_tokens,
+                    thinking_enabled=thinking_enabled,
+                    reasoning_effort=reasoning_effort,
+                    system_suffix=system_suffix,
+                    retries=_MAX_RETRIES if index == 0 else 0,
+                )
+            except LLMError as exc:
+                errors.append(f"{profile.label}: {exc}")
+                if index + 1 < len(order):
+                    logger.warning(
+                        "模型 %s 调用失败，切换到下一个：%s", profile.label, exc
+                    )
+                    continue
+        raise LLMError("所有模型均调用失败：" + "；".join(errors[-4:]))
+
+    async def _chat_once(
+        self,
+        profile: LLMProfile,
+        history: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        state: StreamState | None = None,
+        max_tokens: int | None = None,
+        thinking_enabled: bool | None = None,
+        reasoning_effort: str | None = None,
+        system_suffix: str = "",
+        retries: int = _MAX_RETRIES,
     ) -> tuple[str, dict]:
         """非流式对话，返回 (完整回复, usage)。
 
@@ -141,6 +209,7 @@ class DeepSeekClient:
         没有正文的响应不会视为失败。
         """
         payload = self._build_payload(
+            profile,
             history,
             stream=False,
             tools=tools,
@@ -152,14 +221,14 @@ class DeepSeekClient:
 
         async def _post(headers_attempt: int) -> tuple[int, str]:
             async with self._session.post(
-                self._url,
+                self._url(profile),
                 json=payload,
-                headers=self._headers(headers_attempt),
+                headers=self._headers(profile, headers_attempt),
                 timeout=self._timeout,
             ) as resp:
                 return resp.status, await resp.text()
 
-        attempts = 1 + _MAX_RETRIES
+        attempts = 1 + max(0, retries)
         last_raw = ""
         for attempt in range(attempts):
             try:
@@ -227,13 +296,64 @@ class DeepSeekClient:
         reasoning_effort: str | None = None,
         system_suffix: str = "",
         on_reasoning: Callable[[str], Awaitable[None]] | None = None,
+        preferred_model: str | None = None,
     ) -> AsyncIterator[str]:
-        """流式对话，逐段产出正文增量。
+        """流式对话；首选模型失败且尚未下发正文时，依次尝试其他模型。"""
+        errors: list[str] = []
+        order = self._attempt_order(preferred_model)
+        for index, profile in enumerate(order):
+            if state is not None:
+                state.reasoning_content = ""
+                state.tool_calls = []
+                state.finish_reason = ""
+                state.usage = {}
+            yielded = False
+            try:
+                async with contextlib.aclosing(
+                    self._stream_once(
+                        profile,
+                        history,
+                        tools=tools,
+                        state=state,
+                        max_tokens=max_tokens,
+                        thinking_enabled=thinking_enabled,
+                        reasoning_effort=reasoning_effort,
+                        system_suffix=system_suffix,
+                        on_reasoning=on_reasoning,
+                        retries=_MAX_RETRIES if index == 0 else 0,
+                    )
+                ) as stream:
+                    async for chunk in stream:
+                        yielded = True
+                        yield chunk
+                return
+            except LLMError as exc:
+                if yielded:
+                    raise
+                errors.append(f"{profile.label}: {exc}")
+                if index + 1 < len(order):
+                    logger.warning(
+                        "模型 %s 流式调用失败，切换到下一个：%s", profile.label, exc
+                    )
+                    continue
+        raise LLMError("所有模型均调用失败：" + "；".join(errors[-4:]))
 
-        思考内容、工具调用与 usage 写入 state；不传 state 时只输出正文。
-        on_reasoning 用于实时接收思考增量（仅用于展示）。
-        """
+    async def _stream_once(
+        self,
+        profile: LLMProfile,
+        history: list[dict],
+        tools: list[dict] | None = None,
+        state: StreamState | None = None,
+        max_tokens: int | None = None,
+        thinking_enabled: bool | None = None,
+        reasoning_effort: str | None = None,
+        system_suffix: str = "",
+        on_reasoning: Callable[[str], Awaitable[None]] | None = None,
+        retries: int = _MAX_RETRIES,
+    ) -> AsyncIterator[str]:
+        """向单个模型发起流式请求，逐段产出正文增量。"""
         payload = self._build_payload(
+            profile,
             history,
             stream=True,
             tools=tools,
@@ -242,7 +362,7 @@ class DeepSeekClient:
             reasoning_effort=reasoning_effort,
             system_suffix=system_suffix,
         )
-        attempts = 1 + _MAX_RETRIES
+        attempts = 1 + max(0, retries)
         last_block = ""
         for attempt in range(attempts):
             tool_slots: dict[int, dict] = {}
@@ -251,9 +371,9 @@ class DeepSeekClient:
 
             try:
                 async with self._session.post(
-                    self._url,
+                    self._url(profile),
                     json=payload,
-                    headers=self._headers(attempt),
+                    headers=self._headers(profile, attempt),
                     timeout=self._stream_timeout,
                 ) as resp:
                     if resp.status != 200:

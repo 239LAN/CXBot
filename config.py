@@ -102,6 +102,120 @@ def _get_model_catalog(name: str, default: str) -> list[tuple[str, float, str]]:
     return catalog
 
 
+# 聊天模型候选（二维列表）：id、显示名、base_url（空=沿用 DEEPSEEK_BASE_URL）、
+# 密钥（环境变量名，或直接写 sk- 开头的值）、模型名（DEEPSEEK_MODEL=沿用环境变量）、
+# 价格倍率、是否向该模型发送 thinking / reasoning_effort 参数。
+# 真实密钥只放在 .env（生产机），不要写进这里。
+LLM_PROFILE_ROWS: list[list[object]] = [
+    [
+        "cxai",
+        "[CXAI]DeepSeek-V4.1Flash",
+        "",
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_MODEL",
+        1.0,
+        True,
+    ],
+    [
+        "official",
+        "[官方]DeepSeek-V4.1-Flash(20x)",
+        "https://api.deepseek.com",
+        "OFFICIAL_API_KEY",
+        "deepseek-flash",
+        20.0,
+        True,
+    ],
+    [
+        "kdy-ds",
+        "[KDY稳定]DeepSeek-V4.1-Flash(6x)",
+        "https://ai.kdysite.cloud/v1",
+        "KDY_API_KEY",
+        "deepseek-v4.1-flash",
+        6.0,
+        True,
+    ],
+    [
+        "kdy-glm",
+        "[KDY稳定]GLM-5.4(20x)",
+        "https://ai.kdysite.cloud/v1",
+        "KDY_API_KEY",
+        "glm-5.4",
+        20.0,
+        False,
+    ],
+    [
+        "kdy-kimi",
+        "[KDY稳定]Kimi-K3.1-Pro(25x)",
+        "https://ai.kdysite.cloud/v1",
+        "KDY_API_KEY",
+        "kimi-k3.1-pro",
+        25.0,
+        False,
+    ],
+]
+
+
+@dataclass(frozen=True)
+class LLMProfile:
+    """一个可用的聊天模型连接。"""
+
+    id: str
+    label: str
+    base_url: str
+    api_key: str
+    model: str
+    rate: float = 1.0
+    thinking: bool = True
+
+
+def _load_llm_profiles(
+    default_base: str, default_model: str, default_key: str
+) -> list[LLMProfile]:
+    """把二维配置解析成可用模型列表；未配置密钥的候选自动跳过。"""
+    profiles: list[LLMProfile] = []
+    for row in LLM_PROFILE_ROWS:
+        pid, label, base, key_ref, model, rate, thinking = row
+        key_ref = str(key_ref or "")
+        if key_ref.startswith("sk-"):
+            api_key = key_ref
+        elif key_ref:
+            api_key = _get(key_ref)
+        else:
+            api_key = default_key
+        if not api_key:
+            continue
+        resolved_base = str(base or default_base).rstrip("/")
+        resolved_model = (
+            default_model
+            if not model or str(model) == "DEEPSEEK_MODEL"
+            else str(model)
+        )
+        raw_thinking = str(thinking).lower()
+        supports_thinking = raw_thinking not in {"0", "false", "no", "off"}
+        profiles.append(
+            LLMProfile(
+                id=str(pid),
+                label=str(label),
+                base_url=resolved_base,
+                api_key=api_key,
+                model=resolved_model,
+                rate=float(rate),
+                thinking=supports_thinking,
+            )
+        )
+    if not profiles:
+        profiles.append(
+            LLMProfile(
+                id="cxai",
+                label="[CXAI]默认模型",
+                base_url=default_base,
+                api_key=default_key,
+                model=default_model,
+            )
+        )
+    return profiles
+
+
 @dataclass
 class Config:
     app_id: str
@@ -118,6 +232,7 @@ class Config:
     deepseek_tool_max_tokens: int
     deepseek_thinking_enabled: bool
     deepseek_reasoning_effort: str
+    llm_profiles: list[LLMProfile]
     admin_context_tokens: int
     admin_max_tokens: int
 
@@ -231,6 +346,10 @@ class Config:
         deepseek_base_url = _get(
             "DEEPSEEK_BASE_URL", "https://api.deepseek.com"
         ).rstrip("/")
+        deepseek_model = _get("DEEPSEEK_MODEL", "deepseek-flash")
+        llm_profiles = _load_llm_profiles(
+            deepseek_base_url, deepseek_model, deepseek_api_key
+        )
         image_gen_base_url = (
             _get("IMAGE_GEN_BASE_URL") or deepseek_base_url
         ).rstrip("/")
@@ -250,7 +369,7 @@ class Config:
             intents=_get_int("QQ_INTENTS", (1 << 25) | (1 << 24)),
             deepseek_api_key=deepseek_api_key,
             deepseek_base_url=deepseek_base_url,
-            deepseek_model=_get("DEEPSEEK_MODEL", "deepseek-flash"),
+            deepseek_model=deepseek_model,
             deepseek_temperature=_get_float("DEEPSEEK_TEMPERATURE", 0.8),
             deepseek_max_tokens=_get_int("DEEPSEEK_MAX_TOKENS", 1024),
             deepseek_tool_max_tokens=max(
@@ -258,6 +377,7 @@ class Config:
             ),
             deepseek_thinking_enabled=_get_bool("DEEPSEEK_THINKING", True),
             deepseek_reasoning_effort=_get("DEEPSEEK_REASONING_EFFORT", "low").lower(),
+            llm_profiles=llm_profiles,
             admin_context_tokens=admin_context_tokens,
             admin_max_tokens=max(512, _get_int("ADMIN_MAX_TOKENS", 393216)),
             system_prompt=_get("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,

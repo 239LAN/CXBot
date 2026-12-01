@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.24-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.1.25-blue.svg)](#)
 
 一个运行在 QQ 上的智能助手：接入 QQ Bot API v2，使用 DeepSeek 生成回复，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -62,6 +62,8 @@
 | `/length <tokens>\|default` | 设置输出上限（不超过管理员上限） |
 | `/context` | 查看上下文预算 |
 | `/context <tokens>\|default` | 设置上下文 token 上限（不超过管理员上限） |
+| `/model` | 查看可用模型与当前选择 |
+| `/model <序号>\|default` | 切换模型 / 恢复自动选择（失败时按价格从低到高切换） |
 | `/markdown` | 查看 Markdown 渲染状态 |
 | `/markdown on\|off\|default` | 开 / 关 Markdown 渲染 |
 | `/thinking` | 查看思考强度与思考显示 |
@@ -114,7 +116,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.1.24-install.sh
+sudo bash cxbot-1.1.25-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/.env` 填写配置，再执行：

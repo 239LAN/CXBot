@@ -78,6 +78,8 @@ HELP_COMMON = """基础：
 /length <tokens>|default — 设置输出上限（不超过管理员上限）
 /context — 查看上下文预算
 /context <tokens>|default — 设置上下文 token 上限（不超过管理员上限）
+/model — 查看可用模型列表
+/model <序号>|default — 切换模型/恢复自动选择
 群聊中只有群主、群管理员或 Bot 管理员可以修改这些设置
 
 提示：
@@ -153,6 +155,8 @@ class CommandRouter:
             return await self._context_reply(event, args)
         if command in ("/markdown", "/md", "/渲染"):
             return await self._markdown_reply(event, args)
+        if command in ("/model", "/模型", "/切换模型"):
+            return await self._model_reply(event, args)
         if command in ("/stream", "/流式"):
             return await self._stream_setting_reply(event, args)
         if command in ("/gencode", "/生成重置码"):
@@ -185,6 +189,10 @@ class CommandRouter:
         thinking = await self._preferences.get(scope, "thinking")
         progress = await self._preferences.get(scope, "progress")
         reasoning = await self._preferences.get(scope, "reasoning")
+        model_id = await self._preferences.get(scope, "model")
+        profiles = list(getattr(self._config, "llm_profiles", []) or [])
+        selected = next((item for item in profiles if item.id == model_id), None)
+        model_label = selected.label if selected else "自动选择"
 
         if event.kind == "c2c":
             stream = await self._preferences.get(scope, "stream")
@@ -206,6 +214,7 @@ class CommandRouter:
             f"过程显示　{progress_label}",
             f"思考强度　{self._thinking_label(thinking)}",
             f"思考显示　{reasoning_label}",
+            f"模型　　{model_label}",
             "",
             "主要功能",
             "· 流式对话与长文续传",
@@ -386,6 +395,43 @@ class CommandRouter:
         value = max(1024, min(cap, value))
         await self._preferences.set(scope, "context", str(value))
         return f"上下文预算已设为 {value} tokens（管理员上限 {cap}）。"
+
+    async def _model_reply(
+        self, event: MessageEvent, args: list[str]
+    ) -> str:
+        scope = event.context_key
+        profiles = list(getattr(self._config, "llm_profiles", []) or [])
+        if not profiles:
+            return "当前没有可用的模型配置。"
+        current = await self._preferences.get(scope, "model")
+        raw = args[0].strip().lower() if args else ""
+
+        if not raw or raw in ("list", "列表"):
+            lines = ["可用模型："]
+            for index, profile in enumerate(profiles, 1):
+                mark = "  ← 当前" if profile.id == current else ""
+                lines.append(f"{index}. {profile.label}{mark}")
+            lines.append("")
+            lines.append("自动模式会优先用所选模型，失败后按价格从低到高依次尝试。")
+            lines.append("发送 /model <序号> 切换，/model default 恢复自动选择。")
+            return "\n".join(lines)
+
+        if raw in ("default", "auto", "默认", "自动"):
+            if not self._can_change_settings(event):
+                return GROUP_SETTINGS_DENIED
+            await self._preferences.set(scope, "model", None)
+            return "已恢复自动选择模型（按价格从低到高依次尝试）。"
+
+        if not raw.isdigit():
+            return "用法：/model <序号>；发送 /model 查看列表。"
+        index = int(raw)
+        if index < 1 or index > len(profiles):
+            return f"序号超出范围，可选 1-{len(profiles)}。"
+        if not self._can_change_settings(event):
+            return GROUP_SETTINGS_DENIED
+        profile = profiles[index - 1]
+        await self._preferences.set(scope, "model", profile.id)
+        return f"已切换到 {profile.label}，后续对话生效。"
 
     async def _markdown_reply(
         self, event: MessageEvent, args: list[str]
