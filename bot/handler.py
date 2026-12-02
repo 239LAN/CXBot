@@ -672,9 +672,13 @@ class ChatHandler:
                 return
             chunk, rest = item
             content = chunk + (CONTINUE_HINT if rest else "")
-            # 续传优先用一条流式消息一次性发出已生成部分，避免分条占用被动次数
-            if event.kind == "c2c" and await self._stream_once(
-                event, content, markdown=markdown_on
+            # 续传优先用一条流式消息一次性发出已生成部分，避免分条占用被动次数；
+            # 会话关闭流式时仍按普通消息发送。
+            stream_off = await self._preferences.get(key, "stream") == "off"
+            if (
+                event.kind == "c2c"
+                and not stream_off
+                and await self._stream_once(event, content, markdown=markdown_on)
             ):
                 return
             await self._reply(event, content, markdown=markdown_on)
@@ -1065,6 +1069,33 @@ class ChatHandler:
 
         if event.kind == "c2c":
             tools = self._tool_schemas()
+            stream_off = await self._preferences.get(key, "stream") == "off"
+            if stream_off:
+                try:
+                    await self._text_reply(
+                        event,
+                        messages,
+                        key,
+                        remaining,
+                        thinking_enabled,
+                        reasoning_effort,
+                        "（继续）",
+                        tools=tools,
+                        reply_seq={"next": 1, "reserve": 1},
+                        unlimited=unlimited,
+                        output_limit=remaining,
+                        context_tokens=context_limit,
+                        markdown=markdown_on,
+                        progress_mode=progress_mode,
+                        thinking_display=thinking_display,
+                        run_state=state,
+                        fallback=CONTINUE_EMPTY,
+                        model_id=model_id,
+                    )
+                finally:
+                    if console is not None:
+                        await console.clear_live(key)
+                return
             try:
                 answer, ok = await self._stream_reply(
                     event,
