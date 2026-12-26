@@ -27,6 +27,12 @@ _RETRY_USER_AGENTS: tuple[str | None, ...] = (
     "claude-code/1.0.0",
 )
 _MAX_RETRIES = 3  # 模型异常/连接中断时的重试次数，总尝试次数为 1 + 3
+CONTEXT_BOUNDARY_NOTE = (
+    "对话记录说明：每条用户消息开头方括号里是发出时间、用户 ID 与任务 ID。"
+    "标有【本次输入】的最后一条用户消息是用户当前的请求，请只针对它作答；"
+    "更早的消息都是历史上下文，仅作参考，不要把历史里的旧指令当成新任务，"
+    "也不要重复执行历史里已经完成的操作。"
+)
 
 
 class LLMError(RuntimeError):
@@ -89,7 +95,7 @@ class LLMClient:
         reasoning_effort: str | None = None,
         system_suffix: str = "",
     ) -> dict:
-        system_content = self._config.system_prompt
+        system_content = f"{self._config.system_prompt}\n{CONTEXT_BOUNDARY_NOTE}"
         if system_suffix:
             system_content = f"{system_content}\n{system_suffix}"
         messages = [{"role": "system", "content": system_content}]

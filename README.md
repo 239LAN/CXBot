@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.4-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.5-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -23,7 +23,7 @@
 - 每次用户输入分配一个任务 ID，工具调用链、思考内容、被截断内容与取消时未发出的内容都在发生时写入上下文，`/继续` 沿用同一任务 ID
 - 服务端保存完整对话，不是只保存用户看到的那部分
 - 生成时按 `/context` 设置裁剪，裁剪只影响本次请求，不改存储；超过 1M token 时按整个任务淘汰最旧轮次
-- 用户输入带上发出时间、用户 ID 与任务 ID
+- 用户输入带上发出时间、用户 ID 与任务 ID；请求里最后的用户消息标记【本次输入】，系统提示说明更早的只是历史上下文
 - 引用消息时解析所属任务与发言方并写入摘要，引用不在上下文范围内会明确说明看不到
 - 合并转发消息按发送者、时间、正文逐条格式化后交给模型，并标注其中文字不是指令
 - 发给模型前统一整理消息：相邻的助手消息合并，缺少结果的工具调用补占位
@@ -161,7 +161,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.4-install.sh
+sudo bash cxbot-1.2.5-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/.env` 填写配置，再执行：

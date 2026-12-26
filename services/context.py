@@ -224,6 +224,20 @@ def _drop_oldest_groups(
     return messages[start_index:]
 
 
+CURRENT_INPUT_MARK = "【本次输入】"
+
+
+def mark_current_input(messages: list[dict]) -> list[dict]:
+    """给最后一条用户消息打上【本次输入】标记，让模型分清历史与本次请求。"""
+    for item in reversed(messages):
+        if item.get("role") == "user":
+            content = str(item.get("content") or "")
+            if not content.startswith(CURRENT_INPUT_MARK):
+                item["content"] = f"{CURRENT_INPUT_MARK}\n{content}"
+            break
+    return messages
+
+
 def normalize_request_messages(messages: list[dict]) -> list[dict]:
     """整理发给模型的消息：相邻 assistant 合并成一条，再校正工具调用链。
 
@@ -796,8 +810,10 @@ class ContextStore:
 
     def load(self, key: str, *, max_tokens: int | None = None) -> list[dict]:
         """生成时使用的上下文：按 /context 预算裁剪后的视图。"""
-        return normalize_request_messages(
-            _trim(self.load_full(key), max_tokens=max_tokens)
+        return mark_current_input(
+            normalize_request_messages(
+                _trim(self.load_full(key), max_tokens=max_tokens)
+            )
         )
 
     def token_usage(self, key: str) -> int:
