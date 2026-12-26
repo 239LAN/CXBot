@@ -87,6 +87,55 @@ def _get_legacy(name: str, replacement: str) -> str:
     return raw
 
 
+# 模型相关环境变量的旧名字：新名没配时回退读旧名并打废弃告警
+LLM_LEGACY_ENV_NAMES: dict[str, str] = {
+    "LLM_API_KEY": "DEEPSEEK_API_KEY",
+    "LLM_BASE_URL": "DEEPSEEK_BASE_URL",
+    "LLM_MODEL": "DEEPSEEK_MODEL",
+    "LLM_THINKING": "DEEPSEEK_THINKING",
+    "LLM_REASONING_EFFORT": "DEEPSEEK_REASONING_EFFORT",
+    "LLM_TEMPERATURE": "DEEPSEEK_TEMPERATURE",
+    "LLM_TOOL_MAX_TOKENS": "DEEPSEEK_TOOL_MAX_TOKENS",
+}
+
+
+def _llm_value(name: str, default: str = "") -> str:
+    """读模型相关配置：新名优先，其次旧名（命中时告警），都不存在用默认值。"""
+    raw = _get(name)
+    if not raw:
+        legacy = LLM_LEGACY_ENV_NAMES.get(name)
+        if legacy:
+            raw = _get_legacy(legacy, name)
+    return raw or default
+
+
+def _llm_int(name: str, default: int) -> int:
+    raw = _llm_value(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"环境变量 {name} 必须是整数，当前值：{raw}") from exc
+
+
+def _llm_float(name: str, default: float) -> float:
+    raw = _llm_value(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"环境变量 {name} 必须是数字，当前值：{raw}") from exc
+
+
+def _llm_bool(name: str, default: bool) -> bool:
+    raw = _llm_value(name).lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on", "enabled"}
+
+
 def _get_list(name: str, default: str) -> list[str]:
     raw = _get(name) or default
     return [item.strip() for item in raw.replace("\n", ",").split(",") if item.strip()]
@@ -126,8 +175,8 @@ def _get_model_catalog(name: str, default: str) -> list[tuple[str, float, str]]:
     return catalog
 
 
-# 聊天模型候选（二维列表）：id、显示名、base_url（空=沿用 DEEPSEEK_BASE_URL）、
-# 密钥（环境变量名，或直接写 sk- 开头的值）、模型名（DEEPSEEK_MODEL=沿用环境变量）、
+# 聊天模型候选（二维列表）：id、显示名、base_url（空=沿用 LLM_BASE_URL）、
+# 密钥（环境变量名，或直接写 sk- 开头的值）、模型名（LLM_MODEL=沿用环境变量）、
 # 价格倍率、是否向该模型发送 thinking / reasoning_effort 参数。
 # 真实密钥只放在 .env（生产机），不要写进这里。
 LLM_PROFILE_ROWS: list[list[object]] = [
@@ -135,8 +184,8 @@ LLM_PROFILE_ROWS: list[list[object]] = [
         "cxai",
         "[CXAI]DeepSeek-V4.1Flash",
         "",
-        "DEEPSEEK_API_KEY",
-        "DEEPSEEK_MODEL",
+        "LLM_API_KEY",
+        "LLM_MODEL",
         1.0,
         True,
     ],
@@ -202,8 +251,23 @@ def _load_llm_profiles(
         key_ref = str(key_ref or "")
         if key_ref.startswith("sk-"):
             api_key = key_ref
+        elif key_ref in ("LLM_API_KEY", "DEEPSEEK_API_KEY"):
+            # 默认密钥变量直接用已解析的 default_key，避免重复读旧名告警
+            api_key = default_key
         elif key_ref:
-            api_key = _get(key_ref)
+            if key_ref in LLM_LEGACY_ENV_NAMES:
+                api_key = _llm_value(key_ref)
+            elif key_ref in LLM_LEGACY_ENV_NAMES.values():
+                api_key = _get_legacy(
+                    key_ref,
+                    next(
+                        name
+                        for name, legacy in LLM_LEGACY_ENV_NAMES.items()
+                        if legacy == key_ref
+                    ),
+                )
+            else:
+                api_key = _get(key_ref)
         else:
             api_key = default_key
         if not api_key:
@@ -211,7 +275,7 @@ def _load_llm_profiles(
         resolved_base = str(base or default_base).rstrip("/")
         resolved_model = (
             default_model
-            if not model or str(model) == "DEEPSEEK_MODEL"
+            if not model or str(model) in ("LLM_MODEL", "DEEPSEEK_MODEL")
             else str(model)
         )
         raw_thinking = str(thinking).lower()
@@ -248,14 +312,14 @@ class Config:
     api_base: str
     intents: int
 
-    deepseek_api_key: str
-    deepseek_base_url: str
-    deepseek_model: str
-    deepseek_temperature: float
-    deepseek_max_tokens: int
-    deepseek_tool_max_tokens: int
-    deepseek_thinking_enabled: bool
-    deepseek_reasoning_effort: str
+    llm_api_key: str
+    llm_base_url: str
+    llm_model: str
+    llm_temperature: float
+    llm_max_tokens: int
+    llm_tool_max_tokens: int
+    llm_thinking_enabled: bool
+    llm_reasoning_effort: str
     llm_profiles: list[LLMProfile]
 
     system_prompt: str
@@ -354,9 +418,9 @@ class Config:
                 "缺少 QQ_APP_ID / QQ_CLIENT_SECRET，请把 .env.example 复制为 .env 并填写"
             )
 
-        deepseek_api_key = _get("DEEPSEEK_API_KEY")
-        if not deepseek_api_key:
-            raise RuntimeError("缺少 DEEPSEEK_API_KEY，请在 .env 中填写")
+        llm_api_key = _llm_value("LLM_API_KEY")
+        if not llm_api_key:
+            raise RuntimeError("缺少 LLM_API_KEY，请在 .env 中填写")
 
         context_dir = Path(_get("CONTEXT_DIR") or DATA_DIR / "contexts")
         # 上下文存 SQLite：CONTEXT_DB 可改路径，默认 data/cxbot.db
@@ -386,17 +450,15 @@ class Config:
             max_output_tokens, max(256, _as_int(default_output_raw, 1024))
         )
 
-        deepseek_base_url = _get(
-            "DEEPSEEK_BASE_URL", "https://api.deepseek.com"
+        llm_base_url = _llm_value(
+            "LLM_BASE_URL", "https://api.deepseek.com"
         ).rstrip("/")
-        deepseek_model = _get("DEEPSEEK_MODEL", "deepseek-flash")
-        llm_profiles = _load_llm_profiles(
-            deepseek_base_url, deepseek_model, deepseek_api_key
-        )
+        llm_model = _llm_value("LLM_MODEL", "deepseek-flash")
+        llm_profiles = _load_llm_profiles(llm_base_url, llm_model, llm_api_key)
         image_gen_base_url = (
-            _get("IMAGE_GEN_BASE_URL") or deepseek_base_url
+            _get("IMAGE_GEN_BASE_URL") or llm_base_url
         ).rstrip("/")
-        image_gen_api_key = _get("IMAGE_GEN_API_KEY") or deepseek_api_key
+        image_gen_api_key = _get("IMAGE_GEN_API_KEY") or llm_api_key
         image_gen_models = _get_model_catalog(
             "IMAGE_GEN_MODELS",
             "gpt-image-2|0.75;gpt-image-2.5|1;gpt-image-2.5-flare|1.25"
@@ -410,16 +472,16 @@ class Config:
             token_url=_get("QQ_TOKEN_URL", "https://api.bot.qq.com/app/getAppAccessToken"),
             api_base=_get("QQ_API_BASE", "https://api.sgroup.qq.com").rstrip("/"),
             intents=_get_int("QQ_INTENTS", (1 << 25) | (1 << 24)),
-            deepseek_api_key=deepseek_api_key,
-            deepseek_base_url=deepseek_base_url,
-            deepseek_model=deepseek_model,
-            deepseek_temperature=_get_float("DEEPSEEK_TEMPERATURE", 0.8),
-            deepseek_max_tokens=default_output_tokens,
-            deepseek_tool_max_tokens=max(
-                512, _get_int("DEEPSEEK_TOOL_MAX_TOKENS", 4096)
+            llm_api_key=llm_api_key,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+            llm_temperature=_llm_float("LLM_TEMPERATURE", 0.8),
+            llm_max_tokens=default_output_tokens,
+            llm_tool_max_tokens=max(
+                512, _llm_int("LLM_TOOL_MAX_TOKENS", 4096)
             ),
-            deepseek_thinking_enabled=_get_bool("DEEPSEEK_THINKING", True),
-            deepseek_reasoning_effort=_get("DEEPSEEK_REASONING_EFFORT", "low").lower(),
+            llm_thinking_enabled=_llm_bool("LLM_THINKING", True),
+            llm_reasoning_effort=_llm_value("LLM_REASONING_EFFORT", "low").lower(),
             llm_profiles=llm_profiles,
             system_prompt=_get("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,
             context_dir=context_dir,

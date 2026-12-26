@@ -51,7 +51,7 @@ from services.context import (
     format_user_entry,
 )
 from services.continuation import ContinuationStore
-from services.deepseek import DeepSeekClient, LLMError, StreamState
+from services.llm import LLMClient, LLMError, StreamState
 from services.imagegen import ImageClient, ImageError, TOOL_NAME as IMAGE_TOOL_NAME
 from services.imaging import image_dimensions, prepare_image
 from services.markdown import close_fences, split_markdown_chunks_with_rest, tail_after
@@ -432,7 +432,7 @@ class ChatHandler:
         self,
         config: Config,
         api: QQBotAPI,
-        llm: DeepSeekClient,
+        llm: LLMClient,
         contexts: ContextStore,
         workspace: WorkspaceTools,
         quota: QuotaManager,
@@ -2815,11 +2815,11 @@ class ChatHandler:
     def _thinking_params(self, value: str | None) -> tuple[bool, str]:
         if not value:
             return (
-                self._config.deepseek_thinking_enabled,
-                self._config.deepseek_reasoning_effort,
+                self._config.llm_thinking_enabled,
+                self._config.llm_reasoning_effort,
             )
         if value == "off":
-            return False, self._config.deepseek_reasoning_effort
+            return False, self._config.llm_reasoning_effort
         return True, value
 
     # ---------- 群聊 / 兜底：普通文本 ----------
@@ -3005,7 +3005,10 @@ class ChatHandler:
             rendered = progress.render(limit=4000, max_items=40)
             if rendered:
                 notice_parts.append(rendered)
-        notice = "\n\n".join(notice_parts)
+        # 思考、过程链与正文按顺序拼成一份文本，统一分段发送，不拆成两类消息
+        reply_text = "\n\n".join(
+            part for part in ("\n\n".join(notice_parts), answer) if part
+        )
         # 最终正文入库并收尾任务（工具链在调用时已逐条写库）
         self._save_assistant_text(
             key, task_id, answer, reasoning=reasoning_text or None
@@ -3020,47 +3023,17 @@ class ChatHandler:
         seq = reply_seq["next"] if reply_seq else 1
         if run_state is not None:
             run_state.next_seq = max(run_state.next_seq, seq)
-        notice_rest = ""
-        if notice:
-            # 非流式：先把思考与工具调用发完（装不下会自动分条），再发正文；
-            # 但要给正文留一条被动回复，否则调用链吃光次数后用户只能干等
-            max_replies = (
-                MAX_C2C_PASSIVE_REPLIES if event.kind == "c2c" else MAX_CHUNKS
-            )
-            slots = max_replies - seq + 1
-            if slots > 1:
-                used, notice_rest = await self._reply(
-                    event,
-                    notice,
-                    start_seq=seq,
-                    max_chunks=slots - 1,
-                    task_id=task_id,
-                )
-            elif slots == 1:
-                # 只剩一条：把 /继续 提示压在调用链末尾，正文留给 /继续
-                if (
-                    len(notice) + len(CONTINUE_HINT)
-                    <= self._config.max_reply_chars
-                ):
-                    notice = notice + CONTINUE_HINT
-                used, notice_rest = await self._reply(
-                    event, notice, start_seq=seq, task_id=task_id
-                )
-            else:
-                used, notice_rest = 0, notice
-            seq += used
-            if reply_seq is not None:
-                reply_seq["next"] = seq
-            if run_state is not None:
-                run_state.next_seq = max(run_state.next_seq, seq)
-        _sent, rest = await self._reply(
+        sent, rest = await self._reply(
             event,
-            answer,
+            reply_text,
             start_seq=seq,
             markdown=markdown,
             task_id=task_id,
         )
-        rest = "\n\n".join(part for part in (notice_rest, rest) if part)
+        if reply_seq is not None:
+            reply_seq["next"] = max(reply_seq["next"], seq + sent)
+        if run_state is not None:
+            run_state.next_seq = max(run_state.next_seq, seq + sent)
         if rest:
             # 被动回复条数不足时保留剩余内容，回复末尾已附 /继续 提示
             self._continuations.put(key, rest, task_id=task_id)

@@ -679,15 +679,15 @@ class CommandRouter:
         return (event.group_role or "").lower() in ("owner", "admin")
 
     def _default_thinking(self) -> str:
-        if not self._config.deepseek_thinking_enabled:
+        if not self._config.llm_thinking_enabled:
             return "关闭"
-        return f"开启，强度 {self._config.deepseek_reasoning_effort}"
+        return f"开启，强度 {self._config.llm_reasoning_effort}"
 
     def _thinking_label(self, value: str | None) -> str:
         if value is None:
-            if not self._config.deepseek_thinking_enabled:
+            if not self._config.llm_thinking_enabled:
                 return "关闭"
-            value = self._config.deepseek_reasoning_effort
+            value = self._config.llm_reasoning_effort
         return THINKING_LABELS.get(value, value)
 
     @staticmethod

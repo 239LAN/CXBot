@@ -1,4 +1,4 @@
-"""CXBot 入口：QQ 机器人 + DeepSeek 对话。"""
+"""CXBot 入口：QQ 机器人 + 对话模型。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from services.blocklist import BlockStore
 from services.console import ManualConsole
 from services.context import ContextStore
 from services.continuation import ContinuationStore
-from services.deepseek import DeepSeekClient
+from services.llm import LLMClient
 from services.imagegen import ImageClient
 from services.imaging import PASSTHROUGH_LIMIT, PILLOW_AVAILABLE
 from services.preferences import PreferenceStore
@@ -36,7 +36,7 @@ async def run(config: Config) -> None:
     async with aiohttp.ClientSession() as session:
         tokens = AccessTokenManager(config, session)
         api = QQBotAPI(config, tokens, session)
-        llm = DeepSeekClient(config, session)
+        llm = LLMClient(config, session)
         workspace = WorkspaceTools(
             config.workspace_dir,
             config.workspace_quota_bytes,

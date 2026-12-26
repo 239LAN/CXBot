@@ -385,7 +385,7 @@ NEEDS_CONFIG=0
 if [[ "$CREATED_ENV" -eq 1 ]]; then
     NEEDS_CONFIG=1
 fi
-if grep -Eq '^[[:space:]]*(QQ_APP_ID|DEEPSEEK_API_KEY)[[:space:]]*=[[:space:]]*$' "$PREFIX/.env"; then
+if grep -Eq '^[[:space:]]*(QQ_APP_ID|LLM_API_KEY)[[:space:]]*=[[:space:]]*$' "$PREFIX/.env"; then
     NEEDS_CONFIG=1
 fi
 
@@ -436,7 +436,7 @@ if [[ "$NEEDS_CONFIG" -eq 1 ]]; then
     cat <<EOF
 
 下一步：
-  1) 编辑 $PREFIX/.env，填写 QQ_APP_ID、QQ_CLIENT_SECRET、DEEPSEEK_API_KEY
+  1) 编辑 $PREFIX/.env，填写 QQ_APP_ID、QQ_CLIENT_SECRET、LLM_API_KEY
   2) 启动并设置开机自启：systemctl enable --now $SERVICE_NAME
 EOF
 elif [[ "$ENABLED" -eq 0 ]]; then

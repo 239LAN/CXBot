@@ -224,6 +224,88 @@ def _drop_oldest_groups(
     return messages[start_index:]
 
 
+def normalize_request_messages(messages: list[dict]) -> list[dict]:
+    """整理发给模型的消息：相邻 assistant 合并成一条，再校正工具调用链。
+
+    assistant 消息本来就允许同时带正文和 tool_calls，所以同一侧连续的几条
+    assistant（流式正文、工具轮次、取消时补写的正文）在这里合并成一条：
+    正文按换行拼接，tool_calls 顺序接上，思考内容拼接；遇到 user / tool 断开。
+    合并后校正工具链：缺结果的调用补占位结果，找不到调用方的 tool 消息丢掉。
+    只影响本次请求，不改库里的存法。
+    """
+    merged: list[dict] = []
+    for item in messages:
+        if (
+            merged
+            and item.get("role") == "assistant"
+            and merged[-1].get("role") == "assistant"
+        ):
+            prev = merged[-1]
+            prev_content = str(prev.get("content") or "")
+            item_content = str(item.get("content") or "")
+            if item_content:
+                prev["content"] = (
+                    f"{prev_content}\n{item_content}" if prev_content else item_content
+                )
+            calls = item.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                existing = prev.get("tool_calls")
+                prev["tool_calls"] = (
+                    list(existing) if isinstance(existing, list) else []
+                ) + list(calls)
+            reasoning = item.get("reasoning_content")
+            if reasoning:
+                old_reasoning = prev.get("reasoning_content") or ""
+                prev["reasoning_content"] = (
+                    f"{old_reasoning}\n{reasoning}" if old_reasoning else reasoning
+                )
+            continue
+        merged.append(item)
+
+    normalized: list[dict] = []
+    pending: list[str] = []
+
+    def fill(missing: list[str], template: dict | None) -> None:
+        for tool_id in missing:
+            placeholder: dict = {
+                "role": "tool",
+                "content": "工具结果未记录：该调用被取消或中断。",
+                "tool_call_id": tool_id,
+            }
+            if template:
+                if template.get("task_id"):
+                    placeholder["task_id"] = template["task_id"]
+                if isinstance(template.get("ts"), (int, float)):
+                    placeholder["ts"] = template["ts"]
+            normalized.append(placeholder)
+
+    for item in merged:
+        role = item.get("role")
+        if role == "tool":
+            tool_id = str(item.get("tool_call_id") or "")
+            if tool_id and tool_id in pending:
+                pending.remove(tool_id)
+                normalized.append(item)
+            continue
+        if pending:
+            fill(pending, item)
+            pending = []
+        normalized.append(item)
+        if role == "assistant":
+            calls = item.get("tool_calls")
+            if isinstance(calls, list):
+                ids = [
+                    str(call.get("id"))
+                    for call in calls
+                    if isinstance(call, dict) and call.get("id")
+                ]
+                if ids:
+                    pending = ids
+    if pending:
+        fill(pending, None)
+    return normalized
+
+
 def _trim(
     messages: list[dict], *, max_tokens: int | None = None, keep_last: bool = False
 ) -> list[dict]:
@@ -714,7 +796,9 @@ class ContextStore:
 
     def load(self, key: str, *, max_tokens: int | None = None) -> list[dict]:
         """生成时使用的上下文：按 /context 预算裁剪后的视图。"""
-        return _trim(self.load_full(key), max_tokens=max_tokens)
+        return normalize_request_messages(
+            _trim(self.load_full(key), max_tokens=max_tokens)
+        )
 
     def token_usage(self, key: str) -> int:
         """服务端已存上下文的估算 token 数。"""

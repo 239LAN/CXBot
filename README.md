@@ -1,9 +1,9 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.1-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.2-blue.svg)](#)
 
-一个运行在 QQ 上的智能助手：接入 QQ Bot API v2，使用 DeepSeek 生成回复，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
+一个运行在 QQ 上的智能助手：接入 QQ Bot API v2，通过 OpenAI 兼容接口调用对话模型（默认 DeepSeek 官方接口）生成回复，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
 ## 功能
 
@@ -150,7 +150,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# 编辑 .env，至少填写 QQ_APP_ID、QQ_CLIENT_SECRET、DEEPSEEK_API_KEY
+# 编辑 .env，至少填写 QQ_APP_ID、QQ_CLIENT_SECRET、LLM_API_KEY
 python main.py
 ```
 
@@ -166,11 +166,12 @@ Python 3.10+。图片处理依赖 Pillow（大图与非常规格式会转成 JPE
 | `QQ_INTENTS` | 事件订阅位，默认 `50331648`（群@消息与单聊消息 + 群成员事件）；入群/新人欢迎需要群成员事件权限 |
 | `GROUP_WELCOME_ENABLED` | 新人入群欢迎语默认开关，默认 `on`；群内可用 `/welcome off` 单独关闭 |
 | `GROUP_WELCOME_PROMPT` | 欢迎语默认提示词，用于写入群背景信息，最多 500 字；群内可用 `/welcome prompt` 覆盖 |
-| `DEEPSEEK_API_KEY` | DeepSeek API 密钥 |
-| `DEEPSEEK_MODEL` | 模型名，默认 `deepseek-flash` |
-| `DEEPSEEK_THINKING` | 默认是否开启思考模式 |
-| `DEEPSEEK_REASONING_EFFORT` | 默认思考强度，默认 `low` |
-| `DEEPSEEK_TOOL_MAX_TOKENS` | 工具调用时的输出上限，默认 4096 |
+| `LLM_API_KEY` | 对话模型 API 密钥（OpenAI 兼容接口） |
+| `LLM_BASE_URL` | 模型接口地址，默认 `https://api.deepseek.com` |
+| `LLM_MODEL` | 模型名，默认 `deepseek-flash` |
+| `LLM_THINKING` | 默认是否开启思考模式 |
+| `LLM_REASONING_EFFORT` | 默认思考强度，默认 `low` |
+| `LLM_TOOL_MAX_TOKENS` | 工具调用时的输出上限，默认 4096 |
 | `ASR_ENABLED` | 是否启用第三方 Fun-ASR，默认关闭；开启后需配置 `ASR_API_KEY` |
 | `ASR_BASE_URL` / `ASR_API_KEY` / `ASR_MODEL` | Fun-ASR 录音文件转写接口；`ASR_API_KEY` 留空时只使用 QQ 自带识别文本 |
 | `USE_QQ_ASR_REFER` | 是否优先使用 QQ 语音参考文本，默认开启 |

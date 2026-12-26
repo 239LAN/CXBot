@@ -1,4 +1,4 @@
-"""DeepSeek Chat API 客户端（OpenAI 兼容协议，支持思考模式与工具调用）。"""
+"""对话模型客户端（OpenAI 兼容协议，支持思考模式与工具调用）。"""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ class StreamState:
     finish_reason: str = ""
 
 
-class DeepSeekClient:
+class LLMClient:
     def __init__(self, config: Config, session: aiohttp.ClientSession) -> None:
         self._config = config
         self._session = session
@@ -59,11 +59,11 @@ class DeepSeekClient:
             LLMProfile(
                 id="cxai",
                 label="默认模型",
-                base_url=self._config.deepseek_base_url,
-                api_key=self._config.deepseek_api_key,
-                model=self._config.deepseek_model,
+                base_url=self._config.llm_base_url,
+                api_key=self._config.llm_api_key,
+                model=self._config.llm_model,
                 rate=1.0,
-                thinking=self._config.deepseek_thinking_enabled,
+                thinking=self._config.llm_thinking_enabled,
             )
         ]
 
@@ -98,31 +98,31 @@ class DeepSeekClient:
             # 调用方已按用户额度/管理员上限算好本次输出上限，直接采用
             effective_max = max(1, int(max_tokens))
         else:
-            effective_max = self._config.deepseek_max_tokens
+            effective_max = self._config.llm_max_tokens
             if tools:
                 effective_max = max(
-                    effective_max, self._config.deepseek_tool_max_tokens
+                    effective_max, self._config.llm_tool_max_tokens
                 )
         payload: dict = {
             "model": profile.model,
             "messages": messages,
             "stream": stream,
             "max_tokens": effective_max,
-            "temperature": self._config.deepseek_temperature,
+            "temperature": self._config.llm_temperature,
         }
         if stream:
             # 让 API 在最后一个 chunk 返回真实 token 用量，用于计费
             payload["stream_options"] = {"include_usage": True}
         if profile.thinking:
             thinking = (
-                self._config.deepseek_thinking_enabled
+                self._config.llm_thinking_enabled
                 if thinking_enabled is None
                 else thinking_enabled
             )
             if thinking:
                 payload["thinking"] = {"type": "enabled"}
                 payload["reasoning_effort"] = (
-                    reasoning_effort or self._config.deepseek_reasoning_effort
+                    reasoning_effort or self._config.llm_reasoning_effort
                 )
             else:
                 payload["thinking"] = {"type": "disabled"}
@@ -254,13 +254,13 @@ class DeepSeekClient:
                     )
                     await asyncio.sleep(min(3.0, 1.0 * (attempt + 1)))
                     continue
-                raise LLMError(f"DeepSeek 调用失败：HTTP {status} {raw}")
+                raise LLMError(f"模型调用失败：HTTP {status} {raw}")
 
             try:
                 data = json.loads(raw)
                 message = data["choices"][0]["message"]
             except (ValueError, KeyError, IndexError, TypeError) as exc:
-                raise LLMError(f"DeepSeek 响应解析失败：{raw}") from exc
+                raise LLMError(f"模型响应解析失败：{raw}") from exc
 
             content = message.get("content")
             if not isinstance(content, str):
@@ -270,7 +270,7 @@ class DeepSeekClient:
                     logger.warning("API 返回客户端限制提示，换用备用客户端标识重试")
                     await asyncio.sleep(0.6)
                     continue
-                raise LLMError(f"DeepSeek 拒绝了当前客户端：{content[:300]}")
+                raise LLMError(f"模型拒绝了当前客户端：{content[:300]}")
             if state is not None:
                 state.tool_calls = message.get("tool_calls") or []
                 state.reasoning_content = (
@@ -280,11 +280,11 @@ class DeepSeekClient:
                 )
                 state.finish_reason = data["choices"][0].get("finish_reason") or ""
             if not content.strip() and not (state and state.tool_calls):
-                raise LLMError(f"DeepSeek 返回空内容：{raw}")
+                raise LLMError(f"模型返回空内容：{raw}")
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
             return content.strip(), usage
 
-        raise LLMError(f"DeepSeek 拒绝了当前客户端：{last_raw[:300]}")
+        raise LLMError(f"模型拒绝了当前客户端：{last_raw[:300]}")
 
     async def stream_chat(
         self,
@@ -393,7 +393,7 @@ class DeepSeekClient:
                             retry = True
                         else:
                             raise LLMError(
-                                f"DeepSeek 调用失败：HTTP {resp.status} {raw}"
+                                f"模型调用失败：HTTP {resp.status} {raw}"
                             )
                     else:
                         async for raw_line in resp.content:
@@ -425,7 +425,7 @@ class DeepSeekClient:
                                         retry = True
                                         break
                                     raise LLMError(
-                                        f"DeepSeek 拒绝了当前客户端：{message}"
+                                        f"模型拒绝了当前客户端：{message}"
                                     )
                                 raise LLMError(f"上游返回错误：{message[:300]}")
 
@@ -461,7 +461,7 @@ class DeepSeekClient:
                                     retry = True
                                     break
                                 raise LLMError(
-                                    f"DeepSeek 拒绝了当前客户端：{content[:300]}"
+                                    f"模型拒绝了当前客户端：{content[:300]}"
                                 )
                             if content:
                                 yielded = True
@@ -502,7 +502,7 @@ class DeepSeekClient:
                 raise LLMError("上游返回空内容，请稍后重试")
             return
 
-        raise LLMError(f"DeepSeek 拒绝了当前客户端：{last_block[:300]}")
+        raise LLMError(f"模型拒绝了当前客户端：{last_block[:300]}")
 
     @staticmethod
     def _merge_tool_call(slots: dict[int, dict], call: dict) -> None:
