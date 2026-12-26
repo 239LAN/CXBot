@@ -3170,6 +3170,8 @@ class ChatHandler:
                         msg_id=event.msg_id,
                         msg_seq=seq,
                         markdown=use_markdown,
+                        # 群聊里用户没有 @ 机器人时不补开头换行
+                        lead_newline=event.mentioned,
                     )
                 return await self._api.send_c2c_message(
                     event.user_openid,

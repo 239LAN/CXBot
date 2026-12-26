@@ -67,59 +67,63 @@ def _parse_tokens(raw: str) -> int | None:
     return value if value > 0 else None
 
 HELP_COMMON = """基础：
-/help — 查看帮助
+/help — 查看可用指令
 /about — 查看版本、开源协议与当前设置
 /id — 查看当前会话标识
 /quota — 查看剩余额度
-/quota detail — 查看各周期已用/上限
-/workspace — 查看当前会话空间占用
+/quota detail — 查看各周期已用额度与上限
+/workspace — 查看当前会话的空间占用
 /reset — 清空当前对话上下文
 /continue — 继续发送被截断的内容
 /cancel — 取消当前会话正在进行的任务
-/redeem <重置码> — 恢复自己的额度
-/motd <地址> — 探测 Minecraft Java 服务器（支持 SRV）
+/redeem <重置码> — 使用重置码恢复额度
+/motd <地址> — 查询 Minecraft Java 服务器状态"""
 
-对话设置：
+HELP_SETTINGS = """对话设置：
 /markdown — 查看 Markdown 渲染状态
-/markdown on|off|default — 开/关 Markdown 渲染
+/markdown on|off|default — 开启或关闭 Markdown 渲染
 /thinking — 查看思考强度与思考显示
-/thinking off|low|medium|high|max|default — 调整思考强度
-/thinking show on|off|default — 开/关思考内容显示
+/thinking off|low|medium|high|max|default — 设置思考强度
+/thinking show on|off|default — 开启或关闭思考内容显示
 /progress — 查看过程显示状态
-/progress off|on|default — 关/开过程显示（只显示调用）
+/progress off|on|default — 开启或关闭过程显示
 /length — 查看单次输出上限
-/length <tokens>|default — 设置单次输出上限（单位 token，不超过上限）
+/length <tokens>|default — 设置单次输出上限，参数为 token 数
 /context — 查看上下文预算与服务端上下文用量
-/context <tokens>|default — 设置上下文预算（单位 token，不超过上限）
+/context <tokens>|default — 设置上下文预算，参数为 token 数
 /model — 查看可用模型列表
-/model <序号>|default — 切换模型/恢复自动选择
+/model <序号>|default — 切换模型或恢复自动选择
 /welcome — 查看本群新人欢迎语设置
-/welcome on|off|default — 开/关新人入群欢迎语
-/welcome prompt <提示词> — 设置欢迎语提示词（可写群背景信息）
-/welcome prompt clear — 清空欢迎语提示词
-群聊中只有群主、群管理员或 Bot 管理员可以修改这些设置
+/welcome on|off|default — 开启或关闭新人入群欢迎语
+/welcome prompt <提示词> — 设置本群欢迎语提示词
+/welcome prompt clear — 清空本群欢迎语提示词"""
 
-提示：
-· 群聊请先 @机器人 再发送指令
-· 也可以直接让 AI 修改设置，例如「把过程显示打开」"""
+HELP_STREAM = """/stream — 查看流式输出状态
+/stream on|off|default — 开启或关闭流式输出"""
 
-HELP_PRIVATE = """私聊专属：
-/stream — 查看流式输出状态
-/stream on|off|default — 开/关流式输出"""
+HELP_GROUP_NOTE = "仅群主、群管理员或 Bot 管理员可以修改以上设置。"
+
+HELP_TIPS = """提示：
+· 群聊中请先 @机器人 再发送指令
+· 也可直接让 AI 修改设置，例如「把过程显示打开」"""
 
 HELP_ADMIN = """管理员：
 /gencode [数量] [天数] — 生成重置码
-/resetquota [群标识] — 重置群额度（群聊默认本群）
+/resetquota [群标识] — 重置群额度，群聊默认重置本群
 /block <用户标识> — 拉黑用户
 /unblock <用户标识> — 解除拉黑
-/console — 获取网页控制台验证码（仅私聊，30 秒刷新；别名 /控制台、/验证码）
+/console — 获取网页控制台验证码，仅限私聊，30 秒刷新，别名 /控制台、/验证码
 /update — 检查并安装最新版本"""
 
 
 def help_text(*, group: bool, admin: bool) -> str:
-    parts = [HELP_COMMON]
+    settings = HELP_SETTINGS
     if not group:
-        parts.append(HELP_PRIVATE)
+        settings = f"{settings}\n{HELP_STREAM}"
+    parts = [HELP_COMMON, settings]
+    if group:
+        parts.append(HELP_GROUP_NOTE)
+    parts.append(HELP_TIPS)
     if admin:
         parts.append(HELP_ADMIN)
     return "\n\n".join(parts)

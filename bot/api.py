@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 def _lead_newline(text: str) -> str:
-    """群聊文本消息统一以换行开头（私聊保持原样）。"""
+    """群聊文本消息在需要时以换行开头（私聊保持原样）。"""
     if not text or text.startswith("\n"):
         return text
     return "\n" + text

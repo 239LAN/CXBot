@@ -275,6 +275,7 @@ class ManualConsole:
                 "kind": event.kind,
                 "user_openid": event.user_openid,
                 "group_openid": event.group_openid or "",
+                "mentioned": bool(event.mentioned),
                 "msg_seq": 1,
                 "ts": time.time(),
             }
@@ -350,6 +351,7 @@ class ManualConsole:
                         msg_id=last["msg_id"],
                         msg_seq=seq,
                         markdown=False,
+                        lead_newline=bool(last.get("mentioned", True)),
                     )
                 else:
                     await self._api.send_c2c_message(
@@ -438,6 +440,7 @@ class ManualConsole:
                         msg_id=last["msg_id"],
                         msg_seq=seq,
                         markdown=False,
+                        lead_newline=bool(last.get("mentioned", True)),
                     )
                 else:
                     await self._api.send_c2c_message(
