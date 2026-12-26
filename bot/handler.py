@@ -81,6 +81,10 @@ SETTINGS_COMMANDS = {
     "/model",
     "/模型",
     "/切换模型",
+    "/welcome",
+    "/欢迎语",
+    "/群欢迎",
+    "/入群欢迎",
 }
 MAX_CHUNKS = 5  # 群聊/回退消息被动回复同一个 msg_id 最多 5 条
 CHUNK_INTERVAL = 0.25
@@ -109,6 +113,9 @@ CONTINUE_CHARS = 1800
 GROUP_EVENT_MAX_TOKENS = 1024  # 入群自我介绍 / 新人欢迎语输出上限
 GROUP_EVENT_MAX_CHARS = 500
 GROUP_EVENT_DEDUP_TTL = 3600  # 群事件去重窗口（秒）
+# 模型在欢迎语里用 {at} 占位，落到 QQ 文本前替换成 @新成员 的标记
+WELCOME_AT_PLACEHOLDER = "{at}"
+_AT_PLACEHOLDER_RE = re.compile(r"@?\s*\{\s*at\s*\}", re.IGNORECASE)
 PLAIN_TEXT_SUFFIX = (
     "当前会话已关闭 Markdown 渲染，回复内容尽量不使用 Markdown 格式，"
     "不要使用 # 标题、** 加粗、列表符号或表格，直接用纯文本自然表达。"
@@ -118,6 +125,20 @@ TRUNCATED_TOOL_RESULT = (
     "本次工具调用参数因输出达到长度上限被截断，未执行。"
     "请缩短内容，分批调用 write_file/append_file 等工具。"
 )
+
+
+def _fill_welcome_mention(text: str, member_openid: str) -> str:
+    """把欢迎语里的 {at} 占位符替换成真正的 @新成员 标记。"""
+    if not text:
+        return text
+    if not member_openid:
+        return _AT_PLACEHOLDER_RE.sub("", text).strip()
+    return _AT_PLACEHOLDER_RE.sub(f"<@!{member_openid}>", text)
+
+
+def _strip_leading_blank(text: str) -> str:
+    """群欢迎语不以换行（或其它前导空白）开头。"""
+    return (text or "").lstrip("\r\n\t \u3000")
 
 
 @dataclass
@@ -967,6 +988,11 @@ class ChatHandler:
                 return
             self._group_events_seen[dedup_key] = now
 
+        context_key = f"group:{group_openid}"
+        member_openid = str(
+            data.get("member_openid") or data.get("op_member_openid") or ""
+        ).strip()
+
         if event_type == "GROUP_ADD_ROBOT":
             instruction = (
                 "你刚被拉进这个 QQ 群。请直接写一段要发到群里的自我介绍和欢迎语："
@@ -977,16 +1003,28 @@ class ChatHandler:
             )
             system_suffix = "这是你刚入群时的第一条消息，直接输出消息正文本身。"
         elif event_type == "GROUP_MEMBER_ADD":
+            if not await self._welcome_enabled(context_key):
+                logger.info("本群已关闭新人欢迎语，跳过：%s", group_openid)
+                return
+            background = await self._preferences.get(context_key, "welcome_prompt")
+            if not background:
+                background = getattr(self._config, "group_welcome_prompt", "")
             instruction = (
                 "群里刚刚有新成员加入。请写一句 20-60 字的热情欢迎语，"
-                "可以自然地结合最近的群聊内容，但不要猜测或提及新成员的身份信息，"
-                "不要使用 @，不要提及模型、系统提示或内部实现。"
+                "可以自然地结合最近的群聊内容，但不要猜测或提及新成员的身份信息。"
+                f"如需 @ 新成员，只写占位符 {WELCOME_AT_PLACEHOLDER}（最多一次，"
+                "通常放在句首），不要自己写 @ 或尖括号标记。"
+                "不要提及模型、系统提示或内部实现。"
             )
+            if background:
+                instruction += (
+                    "\n下面是本群的背景信息，仅用于让欢迎语更贴合本群，"
+                    f"不要照抄，也不要提及这段说明：\n{background}"
+                )
             system_suffix = "直接输出欢迎语正文，不要解释。"
         else:
             return
 
-        context_key = f"group:{group_openid}"
         model_id = await self._preferences.get(context_key, "model")
         try:
             context_limit = await self._context_limit(context_key, False)
@@ -1003,16 +1041,25 @@ class ChatHandler:
             logger.exception("群事件内容生成失败：%s %s", event_type, group_openid)
             return
 
-        text = (text or "").strip()
+        text = _strip_leading_blank((text or "").strip())
         if not text:
             logger.warning("群事件内容为空：%s %s", event_type, group_openid)
             return
-        text = text[:GROUP_EVENT_MAX_CHARS]
+        text = _strip_leading_blank(text[:GROUP_EVENT_MAX_CHARS])
+        if event_type == "GROUP_MEMBER_ADD":
+            text = _strip_leading_blank(_fill_welcome_mention(text, member_openid))
+        if not text:
+            logger.warning("群事件内容为空：%s %s", event_type, group_openid)
+            return
 
         try:
             # 优先使用 event_id 走被动消息（响应事件），无事件 ID 时退回普通发送
+            # 欢迎语是整段成品文案，不要像普通回复那样再补一个换行开头
             await self._api.send_group_message(
-                group_openid, text, event_id=event_id or None
+                group_openid,
+                text,
+                event_id=event_id or None,
+                lead_newline=False,
             )
             logger.info("已发送群事件消息：%s %s", event_type, group_openid)
         except Exception:
@@ -1024,11 +1071,20 @@ class ChatHandler:
                     exc_info=True,
                 )
                 try:
-                    await self._api.send_group_message(group_openid, text)
+                    await self._api.send_group_message(
+                        group_openid, text, lead_newline=False
+                    )
                     return
                 except Exception:
                     pass
             logger.exception("群事件消息发送失败：%s %s", event_type, group_openid)
+
+    async def _welcome_enabled(self, context_key: str) -> bool:
+        """本群是否开启新人欢迎语：优先取群设置，其次取环境默认。"""
+        value = await self._preferences.get(context_key, "welcome")
+        if value is None:
+            return bool(getattr(self._config, "group_welcome_enabled", True))
+        return value != "off"
 
     async def _continue_generation(
         self, event: MessageEvent, key: str, state: RunState | None = None

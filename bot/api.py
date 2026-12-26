@@ -173,8 +173,10 @@ class QQBotAPI:
         msg_seq: int = 1,
         markdown: bool = False,
         event_id: str | None = None,
+        lead_newline: bool = True,
     ) -> dict:
-        content = _lead_newline(content)
+        if lead_newline:
+            content = _lead_newline(content)
         if markdown:
             payload: dict = {
                 "msg_type": 2,

@@ -80,6 +80,10 @@ HELP_COMMON = """基础：
 /context <tokens>|default — 设置上下文 token 上限（不超过管理员上限）
 /model — 查看可用模型列表
 /model <序号>|default — 切换模型/恢复自动选择
+/welcome — 查看本群新人欢迎语设置
+/welcome on|off|default — 开/关新人入群欢迎语
+/welcome prompt <提示词> — 设置欢迎语提示词（可写群背景信息）
+/welcome prompt clear — 清空欢迎语提示词
 群聊中只有群主、群管理员或 Bot 管理员可以修改这些设置
 
 提示：
@@ -157,6 +161,8 @@ class CommandRouter:
             return await self._markdown_reply(event, args)
         if command in ("/model", "/模型", "/切换模型"):
             return await self._model_reply(event, args)
+        if command in ("/welcome", "/欢迎语", "/群欢迎", "/入群欢迎"):
+            return await self._welcome_reply(event, text)
         if command in ("/stream", "/流式"):
             return await self._stream_setting_reply(event, args)
         if command in ("/gencode", "/生成重置码"):
@@ -432,6 +438,76 @@ class CommandRouter:
         profile = profiles[index - 1]
         await self._preferences.set(scope, "model", profile.id)
         return f"已切换到 {profile.label}，后续对话生效。"
+
+    async def _welcome_reply(self, event: MessageEvent, text: str) -> str:
+        """群新人欢迎语：开关与自定义提示词（提示词用于插入群背景信息）。"""
+        if event.kind != "group":
+            return "群欢迎语只在群聊中生效，请在群内使用该指令。"
+
+        scope = event.context_key
+        pieces = text.split(None, 1)
+        rest = pieces[1].strip() if len(pieces) > 1 else ""
+        sub = rest.split(None, 1)[0].lower() if rest else ""
+        payload = rest.split(None, 1)[1].strip() if sub and len(rest.split(None, 1)) > 1 else ""
+
+        current = await self._preferences.get(scope, "welcome")
+        prompt = await self._preferences.get(scope, "welcome_prompt")
+
+        if not sub:
+            enabled = current != "off"
+            if current is None and not self._config.group_welcome_enabled:
+                enabled = False
+            suffix = "（默认）" if current is None else ""
+            lines = [f"本群新人欢迎语：{'开启' if enabled else '关闭'}{suffix}"]
+            if prompt:
+                lines.append(f"欢迎语提示词：{prompt}")
+            elif self._config.group_welcome_prompt:
+                lines.append(f"欢迎语提示词（默认）：{self._config.group_welcome_prompt}")
+            else:
+                lines.append("欢迎语提示词：未设置")
+            lines.append("发送 /welcome on|off 开关，/welcome prompt <内容> 设置提示词。")
+            return "\n".join(lines)
+
+        if sub in ("prompt", "提示词", "背景"):
+            if not payload:
+                if prompt:
+                    return f"本群欢迎语提示词：{prompt}"
+                if self._config.group_welcome_prompt:
+                    return (
+                        "本群欢迎语提示词（默认）："
+                        f"{self._config.group_welcome_prompt}"
+                    )
+                return "本群暂未设置欢迎语提示词。"
+            if payload.lower() in ("clear", "reset", "default", "清除", "清空", "默认"):
+                if not self._can_change_settings(event):
+                    return GROUP_SETTINGS_DENIED
+                await self._preferences.set(scope, "welcome_prompt", None)
+                return "已清空本群欢迎语提示词。"
+            if not self._can_change_settings(event):
+                return GROUP_SETTINGS_DENIED
+            limit = getattr(self._config, "group_welcome_prompt_max_chars", 500)
+            content = payload.replace("\r\n", "\n").strip()
+            clipped = len(content) > limit
+            if clipped:
+                content = content[:limit]
+            await self._preferences.set(scope, "welcome_prompt", content)
+            tail = f"（超出 {limit} 字已截断）" if clipped else ""
+            return f"已设置本群欢迎语提示词，之后的新人欢迎语会参考这段背景信息{tail}。"
+
+        if sub in ("on", "off", "default", "开启", "关闭", "默认"):
+            if not self._can_change_settings(event):
+                return GROUP_SETTINGS_DENIED
+            if sub in ("default", "默认"):
+                await self._preferences.set(scope, "welcome", None)
+                default_on = self._config.group_welcome_enabled
+                return f"已恢复默认，新人欢迎语{'开启' if default_on else '关闭'}。"
+            if sub in ("on", "开启"):
+                await self._preferences.set(scope, "welcome", "on")
+                return "已开启本群新人欢迎语。"
+            await self._preferences.set(scope, "welcome", "off")
+            return "已关闭本群新人欢迎语，新成员入群时不再自动欢迎。"
+
+        return "用法：/welcome on|off|default，或 /welcome prompt <提示词>。"
 
     async def _markdown_reply(
         self, event: MessageEvent, args: list[str]

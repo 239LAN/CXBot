@@ -8,6 +8,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
+MAX_WELCOME_PROMPT_CHARS = 500  # 群欢迎语自定义提示词长度上限
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是 CXBot，一个运行在 QQ 上的智能助手。回答要简洁、自然、口语化，适合手机阅读；"
@@ -318,6 +319,10 @@ class Config:
     image_gen_credits: int
     image_gen_max_bytes: int
 
+    group_welcome_enabled: bool
+    group_welcome_prompt: str
+    group_welcome_prompt_max_chars: int
+
     @classmethod
     def from_env(cls) -> "Config":
         load_dotenv(BASE_DIR / ".env")
@@ -501,4 +506,7 @@ class Config:
             image_gen_max_bytes=max(
                 1024 * 1024, _get_int("IMAGE_GEN_MAX_MB", 20) * 1024 * 1024
             ),
+            group_welcome_enabled=_get_bool("GROUP_WELCOME_ENABLED", True),
+            group_welcome_prompt=_get("GROUP_WELCOME_PROMPT")[:MAX_WELCOME_PROMPT_CHARS],
+            group_welcome_prompt_max_chars=MAX_WELCOME_PROMPT_CHARS,
         )

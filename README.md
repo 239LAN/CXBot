@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.26-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.1.27-blue.svg)](#)
 
 一个运行在 QQ 上的智能助手：接入 QQ Bot API v2，使用 DeepSeek 生成回复，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -39,7 +39,7 @@
 - 黑名单：管理员可拉黑用户，禁止其继续使用
 - 取消任务：`/cancel`（别名 `/c`、`/stop`）停止当前会话正在进行的生成与工具调用；非流式回复会把已生成内容先补发出来，再返回取消结果
 - 群聊文本消息统一以换行开头，私聊保持原样（含流式消息）
-- 入群与新人欢迎：被拉进群时由 AI 写自我介绍与功能说明，新成员入群时由 AI 写欢迎语；使用事件被动回复（event_id）而非主动消息，默认关闭思考、输出上限 1024 tokens，读取群上下文但不写入，不扣积分
+- 入群与新人欢迎：被拉进群时由 AI 写自我介绍与功能说明，新成员入群时由 AI 写欢迎语；使用事件被动回复（event_id）而非主动消息，默认关闭思考、输出上限 1024 tokens，读取群上下文但不写入，不扣积分；欢迎语可用 `/welcome off` 关闭，可用 `/welcome prompt` 写入群背景信息（全局默认 `GROUP_WELCOME_ENABLED` / `GROUP_WELCOME_PROMPT`），模型用占位符 `{at}` 表示 @新成员，发送时替换为真正的 @ 标记，且欢迎语不再以换行开头
 - 控制台人工消息超长会被截断并提示，用户发送 `/继续` 可取回剩余内容；管理员退出或关闭网页自动解除全部人工接管
 - Minecraft Java 服务器状态探测：支持 `_minecraft._tcp` SRV 记录，显示延迟、版本、在线人数与 MOTD；AI 也可在用户询问时直接查服
 - AI 代办对话设置：用户明确要求时，AI 可修改过程显示、Markdown、思考强度与显示、流式输出、输出上限与上下文预算（群聊沿用群主/管理员权限）
@@ -64,6 +64,10 @@
 | `/context <tokens>\|default` | 设置上下文 token 上限（不超过管理员上限） |
 | `/model` | 查看可用模型与当前选择 |
 | `/model <序号>\|default` | 切换模型 / 恢复自动选择（失败时按价格从低到高切换） |
+| `/welcome` | 查看本群新人欢迎语设置（开关、提示词） |
+| `/welcome on\|off\|default` | 开 / 关新人入群欢迎语（群聊需管理员） |
+| `/welcome prompt <内容>` | 设置欢迎语提示词，插入群背景信息（群聊需管理员） |
+| `/welcome prompt clear` | 清空欢迎语提示词 |
 | `/markdown` | 查看 Markdown 渲染状态 |
 | `/markdown on\|off\|default` | 开 / 关 Markdown 渲染 |
 | `/thinking` | 查看思考强度与思考显示 |
@@ -147,6 +151,8 @@ Python 3.10+。图片处理依赖 Pillow（大图与非常规格式会转成 JPE
 | --- | --- |
 | `QQ_APP_ID` / `QQ_CLIENT_SECRET` | QQ 机器人凭据 |
 | `QQ_INTENTS` | 事件订阅位，默认 `50331648`（群@消息与单聊消息 + 群成员事件）；入群/新人欢迎需要群成员事件权限 |
+| `GROUP_WELCOME_ENABLED` | 新人入群欢迎语默认开关，默认 `on`；群内可用 `/welcome off` 单独关闭 |
+| `GROUP_WELCOME_PROMPT` | 欢迎语默认提示词，用于写入群背景信息，最多 500 字；群内可用 `/welcome prompt` 覆盖 |
 | `DEEPSEEK_API_KEY` | DeepSeek API 密钥 |
 | `DEEPSEEK_MODEL` | 模型名，默认 `deepseek-flash` |
 | `DEEPSEEK_THINKING` | 默认是否开启思考模式 |
