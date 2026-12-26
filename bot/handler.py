@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from bot.api import QQBotAPI, QQBotAPIError
-from bot.commands import CommandRouter
+from bot.commands import CommandRouter, is_command_syntax_error
 from bot.events import MessageEvent, attachment_kind, split_text_with_rest
 from config import Config
 from services.admins import AdminStore
@@ -120,6 +120,8 @@ CONTINUE_CHARS = 1800
 GROUP_EVENT_MAX_TOKENS = 1024  # 入群自我介绍 / 新人欢迎语输出上限
 GROUP_EVENT_MAX_CHARS = 500
 GROUP_EVENT_DEDUP_TTL = 3600  # 群事件去重窗口（秒）
+GROUP_INPUT_MUTE_SECONDS = 60.0  # 被拉进群后一分钟内不响应用户输入
+GROUP_INPUT_PREFIXES = ("_", "。")  # 群消息全部接收模式下视为输入的触发前缀
 # 模型在欢迎语里用 {at} 占位，落到 QQ 文本前替换成 @新成员 的标记
 WELCOME_AT_PLACEHOLDER = "{at}"
 _AT_PLACEHOLDER_RE = re.compile(r"@?\s*\{\s*at\s*\}", re.IGNORECASE)
@@ -474,6 +476,7 @@ class ChatHandler:
         )
         self._pending_uploads: dict[str, PendingUploads] = {}
         self._group_events_seen: dict[str, float] = {}
+        self._group_joined_at: dict[str, float] = {}  # 记录被拉进群的时间，用于入群静默
         self._group_event_lock = asyncio.Lock()
         self._runs: dict[str, list[RunState]] = {}
         self._context_locks: dict[str, asyncio.Lock] = {}
@@ -481,6 +484,29 @@ class ChatHandler:
     async def handle(self, event: MessageEvent) -> None:
         """入口：/cancel 立即处理，其余消息按会话串行在后台执行。"""
         text = (event.content or "").strip()
+        if event.kind == "group":
+            joined = self._group_joined_at.get(event.group_openid or "")
+            if joined is not None and time.monotonic() - joined < GROUP_INPUT_MUTE_SECONDS:
+                logger.info("入群未满一分钟，忽略群消息：%s", event.context_key)
+                return
+            if not event.mentioned:
+                # 群消息全部接收模式：/ 开头交给指令路由，_ 或 。 开头视为输入，其余忽略
+                if text.startswith("/"):
+                    pass
+                elif text.startswith(GROUP_INPUT_PREFIXES):
+                    stripped = text[1:].strip()
+                    if not stripped and not event.attachments and not event.forward_items:
+                        logger.info("群消息触发前缀后无内容，忽略：%s", event.context_key)
+                        return
+                    event.content = stripped
+                    text = stripped
+                else:
+                    logger.info(
+                        "群消息非触发前缀，忽略：%s：%s",
+                        event.context_key,
+                        (text or "[非文本]").replace("\n", " ")[:80],
+                    )
+                    return
         if text.lower() in CANCEL_COMMANDS:
             await self._cancel_current(event)
             return
@@ -760,6 +786,13 @@ class ChatHandler:
             except Exception:
                 logger.exception("指令执行失败：%s", command)
                 reply = "指令执行失败，请稍后再试。"
+            if (
+                event.kind == "group"
+                and not event.mentioned
+                and is_command_syntax_error(reply)
+            ):
+                logger.info("群消息指令语法不正确，不回复：%s", command)
+                return
             await self._reply(event, reply)
             return
 
@@ -1017,6 +1050,7 @@ class ChatHandler:
         ).strip()
 
         if event_type == "GROUP_ADD_ROBOT":
+            self._group_joined_at[group_openid] = time.monotonic()
             instruction = (
                 "你刚被拉进这个 QQ 群。请直接写一段要发到群里的自我介绍和欢迎语："
                 "说明你是谁（CXBot）以及能为群友做什么，例如日常问答、AI 画图、"

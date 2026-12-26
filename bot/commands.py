@@ -39,6 +39,19 @@ PROGRESS_VALUES = {
 }
 
 GROUP_SETTINGS_DENIED = "只有群主、群管理员或 Bot 管理员可以修改本群设置。"
+UNKNOWN_COMMAND_REPLY = "未知指令。发送 /help 查看可用指令。"
+
+
+def is_command_syntax_error(reply: str) -> bool:
+    """指令回复是否属于未知指令或用法错误，用于群全部消息模式下不回复。"""
+    text = (reply or "").strip()
+    if not text:
+        return True
+    return (
+        text == UNKNOWN_COMMAND_REPLY
+        or text.startswith("用法：")
+        or text.startswith("思考强度可选：")
+    )
 
 
 def _parse_tokens(raw: str) -> int | None:
@@ -189,7 +202,7 @@ class CommandRouter:
             if event.kind == "group":
                 lines.append(f"群标识：{event.group_openid}")
             return "\n".join(lines)
-        return "未知指令。发送 /help 查看可用指令。"
+        return UNKNOWN_COMMAND_REPLY
 
     async def _about_reply(self, event: MessageEvent) -> str:
         scope = event.context_key

@@ -12,6 +12,9 @@ logger = logging.getLogger(__name__)
 
 # 群聊 @ 消息会带 <@!xxx> 或 <@xxx> 前缀
 _MENTION_RE = re.compile(r"<@[!]?[^>]+>")
+# 群聊事件：机器人被 @ 时是 GROUP_AT_MESSAGE_CREATE，
+# 消息接收权限设为全部消息时，普通群消息是 GROUP_MESSAGE_CREATE。
+GROUP_MESSAGE_EVENT_TYPES = ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE")
 
 
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
@@ -76,6 +79,7 @@ class MessageEvent:
     raw: dict = field(default_factory=dict)
     quote_msg_id: str = ""  # 用户引用的那条消息的 ID（拿不到为空）
     forward_items: list[dict] = field(default_factory=list)  # 合并转发里的逐条消息
+    mentioned: bool = True  # 群消息是否因 @机器人 而来；群消息全部接收模式下普通消息为 False
 
     @property
     def context_key(self) -> str:
@@ -177,18 +181,23 @@ def _forward_of(data: dict) -> list[dict]:
 def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
     author = data.get("author") or {}
 
-    if event_type == "GROUP_AT_MESSAGE_CREATE":
+    if event_type in GROUP_MESSAGE_EVENT_TYPES:
         msg_id = str(data.get("id") or "")
         group_openid = data.get("group_openid")
         user_openid = str(author.get("member_openid") or author.get("id") or "")
         if not (msg_id and group_openid and user_openid):
             logger.warning("群消息字段不完整，已忽略：%s", data)
             return None
-        content = _clean_content(data.get("content", ""))
+        raw_content = data.get("content", "") or ""
+        content = _clean_content(raw_content)
         attachments = _parse_attachments(data)
         forward = _forward_of(data)
         if not content and not attachments and not forward:
             return None
+        mentioned = (
+            event_type == "GROUP_AT_MESSAGE_CREATE"
+            or bool(_MENTION_RE.search(raw_content))
+        )
         return MessageEvent(
             kind="group",
             msg_id=msg_id,
@@ -200,6 +209,7 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
             raw=data,
             quote_msg_id=parse_quote_id(data),
             forward_items=forward,
+            mentioned=mentioned,
         )
 
     if event_type == "C2C_MESSAGE_CREATE":
