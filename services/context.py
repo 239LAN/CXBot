@@ -35,7 +35,7 @@ MAX_STORED_TEXT = 2_000_000  # 单条消息正文的兜底上限，只防异常�
 SPILL_CHARS = 20_000  # 单条工具结果超过这么多字符就落成工作空间里的溢出文件
 SPILL_PREVIEW_CHARS = 500  # 摘要里保留开头多少字
 SPILL_TAIL_CHARS = 300  # 摘要里保留结尾多少字
-BLOB_DIR_NAME = ".cxbot-context"  # 溢出文件放在工作空间的这个保留目录
+BLOB_DIR_NAME = ".cxbot-context"  # 溢出文件放在工作空间，与普通目录一样计入配额
 BLOB_RELATIVE = BLOB_DIR_NAME  # 模型在沙箱里看到的相对路径
 
 MIGRATION_VERSION = 2  # v1.1.27（JSON 文件）→ SQLite 的迁移标记
@@ -246,6 +246,7 @@ class ContextStore:
         *,
         db_path: Path | str | None = None,
         blob_root=None,
+        blob_quota=None,
         spill_chars: int = SPILL_CHARS,
     ) -> None:
         self._dir = Path(directory)
@@ -256,6 +257,8 @@ class ContextStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._store_tokens = max(1024, int(store_tokens or STORE_MAX_TOKENS))
         self._blob_root = blob_root
+        # blob_quota(key, quota_bytes) 返回工作空间剩余字节，写溢出文件前先用它核对配额
+        self._blob_quota = blob_quota
         self._spill_chars = max(1000, int(spill_chars or SPILL_CHARS))
         self._lock = threading.RLock()
         self._blob_seq = 0  # 溢出文件名的自增序号，避免同一毫秒内重名
@@ -497,9 +500,11 @@ class ContextStore:
         tool_call_id: str,
         name: str,
         content: str,
+        *,
+        quota_bytes: int | None = None,
     ) -> str:
         """写入一条工具结果，返回最终进上下文的文本（过长时已溢出到工作空间文件）。"""
-        shown, blob = self._spill(key, task_id, content)
+        shown, blob = self._spill(key, task_id, content, quota_bytes)
         with self._lock:
             self._insert_message(
                 key,
@@ -581,11 +586,25 @@ class ContextStore:
             return None
         return root
 
-    def _spill(self, key: str, task_id: str, text: str) -> tuple[str, str]:
+    def _spill(
+        self, key: str, task_id: str, text: str, quota_bytes: int | None = None
+    ) -> tuple[str, str]:
         """超长工具结果落文件，返回 (给模型看的摘要, 文件名)。"""
         text = text or ""
         if len(text) <= self._spill_chars:
             return text, ""
+        if self._blob_quota is not None:
+            try:
+                remaining = self._blob_quota(key, quota_bytes)
+            except Exception:
+                logger.debug("核对溢出文件配额失败：%s", key, exc_info=True)
+                remaining = None
+            if remaining is not None and len(text.encode("utf-8")) > remaining:
+                return (
+                    text[: self._spill_chars]
+                    + "\n…（结果过长，工作空间剩余空间不足，未写入溢出文件，已省略）",
+                    "",
+                )
         directory = self._blob_dir(key)
         head = text[:SPILL_PREVIEW_CHARS]
         tail = text[-SPILL_TAIL_CHARS:] if len(text) > SPILL_TAIL_CHARS else ""
@@ -609,7 +628,6 @@ class ContextStore:
             directory.mkdir(parents=True, exist_ok=True)
             target = directory / name
             target.write_text(text, encoding="utf-8")
-            target.chmod(0o444)  # 只读，避免被改坏历史
         except OSError:
             logger.warning("写入溢出文件失败：%s", name, exc_info=True)
             return text[: self._spill_chars] + "\n…（结果过长，已省略）", ""
@@ -643,7 +661,6 @@ class ContextStore:
                 if not path.is_file() or path.name in referenced:
                     continue
                 try:
-                    path.chmod(0o644)
                     path.unlink()
                 except OSError:
                     continue
@@ -659,7 +676,6 @@ class ContextStore:
                 continue
             path = directory / name
             try:
-                path.chmod(0o644)
                 path.unlink(missing_ok=True)
             except OSError:
                 continue

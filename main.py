@@ -57,6 +57,10 @@ async def run(config: Config) -> None:
             config.context_dir,
             db_path=config.context_db,
             blob_root=lambda key: workspace.root_for(key.split(":", 1)[-1]),
+            # 溢出文件一样占用工作空间配额，写之前先核对剩余空间
+            blob_quota=lambda key, quota: workspace.remaining_bytes(
+                key.split(":", 1)[-1], quota_bytes=quota
+            ),
         )
         quota = QuotaManager(
             config.quota_file,

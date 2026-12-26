@@ -19,7 +19,6 @@ MB = 1024 * 1024
 MAX_READ_BYTES = 64 * 1024
 # 真正超长的工具结果由上下文层溢出到工作空间文件（只留摘要），这里只做兜底
 MAX_TOOL_RESULT_CHARS = 200_000
-CONTEXT_BLOB_DIR = ".cxbot-context"  # 上下文溢出文件目录（不计入配额、不自动清理）
 MAX_SEND_FILE_BYTES = 200 * MB  # QQ 富媒体文件硬上限
 MEMORY_FILE = "MEMORY.md"  # 默认记忆文件（会话空间根目录）
 
@@ -253,6 +252,13 @@ class WorkspaceTools:
         """当前会话空间的容量上限。"""
         return quota_bytes or self._quota_override.get() or self._quota
 
+    def remaining_bytes(
+        self, user_openid: str, *, quota_bytes: int | None = None
+    ) -> int:
+        """当前会话空间还能写多少字节（上下文溢出文件写之前用来核对）。"""
+        limit = self.limit_bytes(user_openid, quota_bytes=quota_bytes)
+        return max(0, limit - self.used_bytes(user_openid, quota_bytes=quota_bytes))
+
     # ---------- 访问记录与自动清理 ----------
 
     def _load_access(self) -> dict[str, float]:
@@ -311,8 +317,6 @@ class WorkspaceTools:
             for path in sorted(root.rglob("*")):
                 if not path.is_file():
                     continue
-                if CONTEXT_BLOB_DIR in path.relative_to(root).parts:
-                    continue
                 key = f"{root.name}/{path.relative_to(root).as_posix()}"
                 try:
                     mtime = path.stat().st_mtime
@@ -364,9 +368,6 @@ class WorkspaceTools:
         for item in root.rglob("*"):
             if not item.is_file():
                 continue
-            if CONTEXT_BLOB_DIR in item.relative_to(root).parts:
-                # 上下文溢出文件是机器人内部数据，不计入用户配额
-                continue
             total += item.lstat().st_size
         return total
 
@@ -390,8 +391,6 @@ class WorkspaceTools:
         for path in root.rglob("*"):
             try:
                 if not path.is_file():
-                    continue
-                if CONTEXT_BLOB_DIR in path.relative_to(root).parts:
                     continue
                 stat = path.stat()
             except OSError:
@@ -433,7 +432,6 @@ class WorkspaceTools:
             item
             for item in root.rglob("*")
             if item.is_file()
-            and CONTEXT_BLOB_DIR not in item.relative_to(root).parts
         ]
         used = sum(item.lstat().st_size for item in files)
         limit = quota or self._quota_override.get() or self._quota

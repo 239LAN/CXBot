@@ -109,7 +109,6 @@ MAX_TOOL_CALLS_PER_ROUND = 8
 MAX_C2C_PASSIVE_REPLIES = 4  # 单聊同一条消息最多回复 4 次（含流式消息）
 DIRECT_UPLOAD_MAX_BYTES = 5 * 1024 * 1024  # 超过后走分片上传
 PENDING_UPLOAD_TTL = 600  # 只发附件后，等待提示词的最长时间（秒）
-MAX_PENDING_ATTACHMENTS = 10
 MAX_PENDING_SESSIONS = 128  # 暂存附件的会话数硬上限，防止内存随用户数增长
 MAX_PROGRESS_CHARS = 400
 THINKING_STREAM_CHARS = 800  # 私聊开启思考显示时，最多把多少字追加到流式正文
@@ -575,7 +574,12 @@ class ChatHandler:
             )
 
     def _append_turn_message(
-        self, key: str, task_id: str, message: dict
+        self,
+        key: str,
+        task_id: str,
+        message: dict,
+        *,
+        quota_bytes: int | None = None,
     ) -> dict:
         """工具链消息随写随存（不等任务结束），返回真正要放进上下文的那条。"""
         if not task_id:
@@ -588,6 +592,7 @@ class ChatHandler:
                 str(message.get("tool_call_id") or ""),
                 str(message.get("name") or ""),
                 str(message.get("content") or ""),
+                quota_bytes=quota_bytes,
             )
             return {**message, "content": shown}
         self._contexts.append(key, task_id, message)
@@ -763,6 +768,10 @@ class ChatHandler:
         if console is not None and await console.submit(event):
             # 人工接管：消息已进入网页控制台，等待人工回复
             logger.info("会话处于人工接管，跳过 AI 回复：%s", key)
+            return
+
+        # 统一附件数上限：超限整条拒收（不处理本条正文，已暂存附件一并清空）
+        if await self._reject_oversized_attachments(event, key):
             return
 
         if not text and (event.image_attachments or event.document_attachments):
@@ -1355,17 +1364,20 @@ class ChatHandler:
     async def _handle_attachment_only(self, event: MessageEvent, key: str) -> None:
         """只发文件/图片时先提示上传成功，内容暂存到下一次提示词。"""
         count = len(event.file_attachments)
-        await self._reply(
-            event, f"[{count}个文件上传成功，请继续上传或发送提示词]"
-        )
+        limit = self._config.attachment_max_count
         # 附件内容不再自动读取：只把清单交给模型，由模型自己下载后再看
         voice_texts, _ = await self._load_voices(event)
-        self._add_pending_uploads(
+        total = self._add_pending_uploads(
             key,
             voice_texts=voice_texts,
             attachments=event.file_attachments,
         )
-        logger.info("暂存附件：%s，%d 个", key, count)
+        await self._reply(
+            event,
+            f"[已收到{count}个附件，当前共{total}/{limit}个，"
+            "请继续上传或发送提示词]",
+        )
+        logger.info("暂存附件：%s，%d 个（共 %d 个）", key, count, total)
 
     def _add_pending_uploads(
         self,
@@ -1398,11 +1410,47 @@ class ChatHandler:
         pending.voice_texts = (
             pending.voice_texts + voice_texts
         )[-self._config.voice_max_count :]
-        pending.attachments = (
-            pending.attachments + attachments
-        )[-MAX_PENDING_ATTACHMENTS:]
+        # 附件数量已在上层按 attachment_max_count 校验过（超限直接拒收），这里不再截断
+        pending.attachments = pending.attachments + attachments
         pending.updated_at = time.monotonic()
         self._pending_uploads[key] = pending
+        return len(pending.attachments)
+
+    async def _reject_oversized_attachments(
+        self, event: MessageEvent, key: str
+    ) -> bool:
+        """本条附件与已暂存附件合计超过统一上限时整条拒收，返回 True。
+
+        拒收时提示用户并把该会话已暂存的附件一起清空，不做静默截断。
+        """
+        current = len(event.file_attachments)
+        if current == 0:
+            return False
+        previous = self._pending_attachment_count(key)
+        limit = self._config.attachment_max_count
+        if previous + current <= limit:
+            return False
+        self._pending_uploads.pop(key, None)
+        logger.info(
+            "附件超限拒收：%s，本条 %d 个 + 已暂存 %d 个 > 上限 %d 个",
+            key, current, previous, limit,
+        )
+        cleared = "已清空之前暂存的附件，" if previous else ""
+        await self._reply(
+            event,
+            f"附件不能超过{limit}个（本条{current}个，之前暂存{previous}个），"
+            f"{cleared}请减少后重新发送。",
+        )
+        return True
+
+    def _pending_attachment_count(self, key: str) -> int:
+        """当前会话已暂存、还没配提示词的附件数量（过期视为 0）。"""
+        pending = self._pending_uploads.get(key)
+        if pending is None:
+            return 0
+        if time.monotonic() - pending.updated_at > PENDING_UPLOAD_TTL:
+            return 0
+        return len(pending.attachments)
 
     def _take_pending_uploads(self, key: str) -> PendingUploads | None:
         pending = self._pending_uploads.pop(key, None)
@@ -1425,19 +1473,17 @@ class ChatHandler:
         voice_texts = (pending.voice_texts + voice_texts)[
             -self._config.voice_max_count :
         ]
-        event.attachments = (pending.attachments + event.attachments)[
-            -MAX_PENDING_ATTACHMENTS :
-        ]
+        # 数量上限已在收消息时校验（超限拒收），这里完整合并，不做静默截断
+        event.attachments = pending.attachments + event.attachments
         return voice_texts
 
-    @staticmethod
-    def _attachment_note(event: MessageEvent) -> str:
+    def _attachment_note(self, event: MessageEvent) -> str:
         """[可处理附件] 清单：序号与 save_attachment 的 index 一一对应（不含语音）。"""
         items = event.file_attachments
         if not items:
             return ""
         lines = ["[可处理附件]"]
-        for index, item in enumerate(items[:10], 1):
+        for index, item in enumerate(items, 1):
             name = Path(str(item.get("filename") or "")).name
             if not name:
                 name = f"attachment_{index}"
@@ -1447,8 +1493,6 @@ class ChatHandler:
             except (TypeError, ValueError):
                 size_text = ""
             lines.append(f"{index}. {attachment_kind(item)}：{name}{size_text}")
-        if len(items) > 10:
-            lines.append("…（更多附件已省略）")
         lines.append(
             "（附件内容不会自动进上下文：先 save_attachment 下载到工作空间，"
             "图片再用 view_image 查看，其他文件用 run_command 读取）"
@@ -2017,6 +2061,7 @@ class ChatHandler:
                                 "tool_call_id": call["id"],
                                 "content": TRUNCATED_TOOL_RESULT,
                             },
+                            quota_bytes=self._workspace_quota(event),
                         )
                     )
                 _round += 1
@@ -2061,6 +2106,7 @@ class ChatHandler:
                             "tool_call_id": tool_call_id,
                             "content": result,
                         },
+                        quota_bytes=self._workspace_quota(event),
                     )
                 )
             if image_sink:
@@ -2886,6 +2932,7 @@ class ChatHandler:
                                 "tool_call_id": call["id"],
                                 "content": TRUNCATED_TOOL_RESULT,
                             },
+                            quota_bytes=self._workspace_quota(event),
                         )
                     )
                 _round += 1
@@ -2923,6 +2970,7 @@ class ChatHandler:
                             "tool_call_id": call["id"],
                             "content": result,
                         },
+                        quota_bytes=self._workspace_quota(event),
                     )
                 )
             if image_sink:

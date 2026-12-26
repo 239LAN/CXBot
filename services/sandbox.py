@@ -422,11 +422,6 @@ class CommandSandbox:
             str(cwd),
             str(cwd),
         ]
-        # 上下文溢出文件放在工作空间的 .cxbot-context/，只读挂载，
-        # 模型可以读全文但改不坏历史
-        blob_dir = Path(cwd) / ".cxbot-context"
-        if blob_dir.is_dir():
-            args += ["--ro-bind", str(blob_dir), str(blob_dir)]
         args += [
             "--chdir",
             str(cwd),

@@ -294,7 +294,7 @@ class Config:
     admin_file: Path
     block_file: Path
 
-    image_max_count: int
+    attachment_max_count: int
     image_max_bytes: int
     image_total_bytes: int
     document_max_count: int
@@ -475,7 +475,8 @@ class Config:
             ),
             admin_file=Path(_get("ADMIN_FILE") or DATA_DIR / "admins.json"),
             block_file=Path(_get("BLOCK_FILE") or DATA_DIR / "blocked.json"),
-            image_max_count=max(1, _get_int("IMAGE_MAX_COUNT", 4)),
+            # 统一附件数上限（图片 + 文件，不含语音）：超过就拒收并清空已暂存的附件
+            attachment_max_count=max(1, _get_int("ATTACHMENT_MAX_COUNT", 4)),
             # 下载上限只管原始文件大小，真正发给模型前会重新压缩，所以可以放宽
             image_max_bytes=max(
                 256 * 1024, _get_int("IMAGE_MAX_MB", 20) * 1024 * 1024
