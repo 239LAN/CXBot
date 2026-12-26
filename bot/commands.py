@@ -75,9 +75,9 @@ HELP_COMMON = """基础：
 /progress — 查看过程显示状态
 /progress off|on|default — 关/开过程显示（只显示调用）
 /length — 查看单次输出上限
-/length <tokens>|default — 设置输出上限（不超过管理员上限）
-/context — 查看上下文预算
-/context <tokens>|default — 设置上下文 token 上限（不超过管理员上限）
+/length <tokens>|default — 设置单次输出上限（单位 token，不超过上限）
+/context — 查看上下文预算与服务端上下文用量
+/context <tokens>|default — 设置上下文预算（单位 token，不超过上限）
 /model — 查看可用模型列表
 /model <序号>|default — 切换模型/恢复自动选择
 /welcome — 查看本群新人欢迎语设置
@@ -123,6 +123,7 @@ class CommandRouter:
         workspace: WorkspaceTools,
         blocks: BlockStore,
         updater=None,
+        contexts=None,
     ) -> None:
         self._config = config
         self._quota = quota
@@ -132,6 +133,7 @@ class CommandRouter:
         self._workspace = workspace
         self._blocks = blocks
         self._updater = updater
+        self._contexts = contexts
 
     async def route(self, event: MessageEvent, text: str) -> str:
         parts = text.split()
@@ -224,11 +226,9 @@ class CommandRouter:
             "",
             "主要功能",
             "· 流式对话与长文续传",
-            "· 文件读写与会话空间",
-            "· 在线命令执行（沙箱）",
-            "· 网页搜索与抓取",
-            "· 文档解析、图片识别、语音转写",
-            "· AI 画图与 Minecraft 查服",
+            "· 会话空间与在线命令执行（沙箱）",
+            "· 附件下载、图片查看、语音转写",
+            "· AI 画图（保存到工作空间）与 Minecraft 查服",
             "· 群聊公用与额度管理",
             "",
             "通过 AGPL-3.0 协议开源",
@@ -350,45 +350,54 @@ class CommandRouter:
         self, event: MessageEvent, args: list[str]
     ) -> str:
         scope = event.context_key
-        cap = self._config.admin_max_tokens
+        default = self._config.default_output_tokens
+        cap = self._config.max_output_tokens
         current = await self._preferences.get(scope, "length")
         if not args:
-            value = current or str(cap)
+            value = current or str(default)
             suffix = "（默认）" if current is None else ""
             return (
                 f"单次输出上限：{value} tokens{suffix}\n"
-                f"可设为 256-{cap}，例如 /length 4096"
+                f"可设为 256-{cap} tokens，例如 /length 4096"
             )
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
         raw = args[0].lower()
         if raw == "default":
             await self._preferences.set(scope, "length", None)
-            return f"单次输出上限已恢复默认（{cap} tokens）。"
+            return f"单次输出上限已恢复默认（{default} tokens）。"
         value = _parse_tokens(raw)
         if value is None:
             return "用法：/length <tokens>|default，例如 /length 4096"
         value = max(256, min(cap, value))
         await self._preferences.set(scope, "length", str(value))
-        return f"单次输出上限已设为 {value} tokens（管理员上限 {cap}）。"
+        return f"单次输出上限已设为 {value} tokens（上限 {cap} tokens）。"
 
     async def _context_reply(
         self, event: MessageEvent, args: list[str]
     ) -> str:
         scope = event.context_key
-        cap = self._config.admin_context_tokens
-        if self._admins.is_admin(event.user_openid):
-            default = cap
-        else:
-            default = self._config.context_max_tokens
+        default = self._config.default_context_tokens
+        cap = self._config.context_max_tokens
         current = await self._preferences.get(scope, "context")
         if not args:
             value = current or str(default)
             suffix = "（默认）" if current is None else ""
-            return (
-                f"上下文预算：{value} tokens{suffix}\n"
-                f"可设为 1024-{cap}，例如 /context 32000"
-            )
+            lines = [
+                f"上下文预算：{value} tokens{suffix}",
+                f"可设为 1024-{cap} tokens，例如 /context 32000",
+            ]
+            if self._contexts is not None:
+                used = self._contexts.token_usage(scope)
+                tasks = 0
+                counter = getattr(self._contexts, "task_count", None)
+                if counter is not None:
+                    tasks = counter(scope)
+                detail = f"服务端已存上下文：约 {used} tokens"
+                if tasks:
+                    detail += f"，{tasks} 个任务"
+                lines.append(detail + "（存完整上下文，按上面的预算裁剪后用于生成）")
+            return "\n".join(lines)
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
         raw = args[0].lower()
@@ -400,7 +409,7 @@ class CommandRouter:
             return "用法：/context <tokens>|default，例如 /context 32000"
         value = max(1024, min(cap, value))
         await self._preferences.set(scope, "context", str(value))
-        return f"上下文预算已设为 {value} tokens（管理员上限 {cap}）。"
+        return f"上下文预算已设为 {value} tokens（上限 {cap} tokens）。"
 
     async def _model_reply(
         self, event: MessageEvent, args: list[str]

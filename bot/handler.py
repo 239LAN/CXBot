@@ -3,13 +3,21 @@
 上下文策略：
 - 单聊（C2C）按用户隔离：c2c:{user_openid}
 - 群聊按群共享：group:{group_openid}（同一群内所有成员共用一份上下文）
+- 上下文存服务端 SQLite（data/cxbot.db）：每次用户输入分配一个任务 ID，
+  该任务的工具调用链、思考内容、被截断但没继续的内容、取消时没发出的内容
+  都在发生时立刻入库；/继续 沿用同一个任务 ID，不重复分配
+- 生成与展示时再按会话的 /context 设置裁剪；上下文一律以服务端存储为准
+- 用户引用某条消息时，把被引用消息所属任务的 ID 一起交给模型；
+  合并转发消息格式化成带来源说明的记录交给模型
 
 回复策略：
 - 单聊默认使用流式消息（/v2/users/{openid}/stream_messages，可用 /stream off 关闭），
-  并开放 50MB 私有文件空间工具与网页工具
+  并开放 50MB 私有文件空间（读写一律靠沙箱命令，需要联网时用 curl）
 - 群聊没有流式接口，使用普通文本分条回复；工作空间与沙箱按群共享，
-  同样支持网页搜索、抓取与文件处理
-- 用户发送图片时，下载后以 base64 data URL 作为多模态输入传给模型
+  工具与私聊一致
+- 用户发来的图片与文件只给清单，模型需 save_attachment 下载后再用 view_image /
+  run_command 查看；view_image 会把压缩后的图片放进这一轮上下文
+- 回复就是普通被动回复，不再携带引用原消息的字段（平台没有这个接口）
 """
 
 from __future__ import annotations
@@ -17,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import io
 import json
 import logging
 import re
@@ -29,11 +36,6 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-try:
-    from PIL import Image
-except ImportError:  # 未安装 Pillow 时不做压缩
-    Image = None
-
 from bot.api import QQBotAPI, QQBotAPIError
 from bot.commands import CommandRouter
 from bot.events import MessageEvent, attachment_kind, split_text_with_rest
@@ -42,24 +44,30 @@ from services.admins import AdminStore
 from services.asr import ASRClient, ASRError
 from services.blocklist import BlockStore
 from services.console import ManualConsole
-from services.context import ContextStore
+from services.context import (
+    TASK_CANCELLED,
+    ContextStore,
+    format_forward_block,
+    format_user_entry,
+)
 from services.continuation import ContinuationStore
 from services.deepseek import DeepSeekClient, LLMError, StreamState
-from services.documents import DocumentError, extract_text
 from services.imagegen import ImageClient, ImageError, TOOL_NAME as IMAGE_TOOL_NAME
+from services.imaging import image_dimensions, prepare_image
 from services.markdown import close_fences, split_markdown_chunks_with_rest, tail_after
 from services.preferences import PreferenceStore
 from services.quota import QuotaManager
 from services.reset_codes import ResetCodeStore
-from services.web import WebError, WebTools, _validate_url
+from services.netguard import WebError, _validate_url
 from services.workspace import MEMORY_FILE, ToolError, WorkspaceTools
 
 logger = logging.getLogger(__name__)
 
-WEB_TOOL_NAMES = {"web_search", "web_fetch"}
 SHOW_FILE_TOOL = "show_file"
 SHOW_FILE_DONE = "已把文件内容直接展示给用户，请不要重复粘贴这段内容。"
+VIEW_IMAGE_TOOL = "view_image"
 ATTACHMENT_DOWNLOAD_TIMEOUT = 20.0
+MAX_ATTACHMENT_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 保存附件时完整下载，超过才报错
 
 RESET_COMMANDS = {"/reset", "/clear", "重置上下文", "清空上下文"}
 CANCEL_COMMANDS = {"/cancel", "/c", "/stop"}
@@ -123,17 +131,26 @@ PLAIN_TEXT_SUFFIX = (
 FALLBACK_REPLY = "抱歉，我这边暂时出了点问题，请稍后再试～"
 TRUNCATED_TOOL_RESULT = (
     "本次工具调用参数因输出达到长度上限被截断，未执行。"
-    "请缩短内容，分批调用 write_file/append_file 等工具。"
+    "请缩短内容，分批执行命令或拆分本次调用。"
 )
 
 
 def _fill_welcome_mention(text: str, member_openid: str) -> str:
-    """把欢迎语里的 {at} 占位符替换成真正的 @新成员 标记。"""
+    """把欢迎语里的 {at} 占位符替换成 QQ 群消息能解析的 @新成员 标记。
+
+    QQ 群聊（v2）用 `<@openid>`，带 `!` 的 `<@!openid>` 是频道写法，群里不会被解析。
+    """
     if not text:
         return text
     if not member_openid:
-        return _AT_PLACEHOLDER_RE.sub("", text).strip()
-    return _AT_PLACEHOLDER_RE.sub(f"<@!{member_openid}>", text)
+        return _clean_welcome_markup(_AT_PLACEHOLDER_RE.sub("", text).strip())
+    filled = _AT_PLACEHOLDER_RE.sub(f"<@{member_openid}>", text)
+    return _clean_welcome_markup(filled)
+
+
+def _clean_welcome_markup(text: str) -> str:
+    """兜底清掉没被替换掉的占位符，避免把花括号原样发到群里。"""
+    return _AT_PLACEHOLDER_RE.sub("", text or "").strip()
 
 
 def _strip_leading_blank(text: str) -> str:
@@ -148,10 +165,12 @@ class RunState:
     task: asyncio.Task | None = None
     streaming: bool = False
     partial: str = ""
-    history_text: str = ""  # 本轮用户输入（写入上下文用）
-    answer: str = ""  # 已实际下发的回复正文（取消时写入上下文）
+    task_id: str = ""  # 本次任务 ID（用户输入、模型输出、/继续 都挂在这个任务下）
+    assistant_row: int = 0  # 正在写的助手消息行号（取消时把未发出的内容补写进去）
+    answer: str = ""  # 已实际下发的回复正文
+    generated: str = ""  # 已生成的完整正文（含未发出的部分）
     close_callback: Callable[[], Awaitable[None]] | None = None
-    context_written: bool = False  # 本轮是否已写入上下文，避免取消时重复追加
+    context_written: bool = False  # 本轮任务是否已收尾，避免重复收尾
     stream_count: int = 0  # 已创建的流式消息条数
     next_seq: int = 1  # 下一条被动回复可用的 msg_seq
 
@@ -160,8 +179,6 @@ class RunState:
 class PendingUploads:
     """用户只发附件、还没发提示词时暂存的内容。"""
 
-    images: list[str] = field(default_factory=list)
-    document_blocks: list[str] = field(default_factory=list)
     voice_texts: list[str] = field(default_factory=list)
     attachments: list[dict] = field(default_factory=list)
     updated_at: float = 0.0
@@ -190,42 +207,22 @@ def _tool_arg(arguments: str, key: str) -> str:
 
 MEMORY_READ_LABEL = "读取记忆"
 MEMORY_WRITE_LABEL = "修改记忆"
-MEMORY_WRITE_TOOLS = {
-    "write_file",
-    "append_file",
-    "edit_file",
-    "replace_lines",
-    "delete_file",
-    "delete_dir",
-    "copy_path",
-    "rename_path",
-}
 # 命令里出现这些写法视为“写” MEMORY.md，否则按读取处理
 _COMMAND_WRITE_RE = re.compile(
     r"(?<![0-9&])>>?|\btee\b|\bsed\s+-i\b|\brm\b|\bmv\b|\bcp\b|\btruncate\b|\bdd\b"
 )
 
 
-def _is_memory_path(path: str) -> bool:
-    return Path(str(path or "").strip()).name.lower() == MEMORY_FILE.lower()
-
-
 def _memory_label(name: str, arguments: str) -> str:
-    """读写默认记忆文件 MEMORY.md 时返回专用提示，其余返回空串。"""
-    if name == "run_command":
-        command = _tool_arg(arguments, "command")
-        if MEMORY_FILE.lower() not in command.lower():
-            return ""
-        if _COMMAND_WRITE_RE.search(command):
-            return MEMORY_WRITE_LABEL
-        return MEMORY_READ_LABEL
-    if name == "read_file":
-        return MEMORY_READ_LABEL if _is_memory_path(_tool_arg(arguments, "path")) else ""
-    if name in MEMORY_WRITE_TOOLS:
-        paths = (_tool_arg(arguments, "path"), _tool_arg(arguments, "new_path"))
-        if any(_is_memory_path(item) for item in paths):
-            return MEMORY_WRITE_LABEL
-    return ""
+    """命令里读写默认记忆文件 MEMORY.md 时返回专用提示，其余返回空串。"""
+    if name != "run_command":
+        return ""
+    command = _tool_arg(arguments, "command")
+    if MEMORY_FILE.lower() not in command.lower():
+        return ""
+    if _COMMAND_WRITE_RE.search(command):
+        return MEMORY_WRITE_LABEL
+    return MEMORY_READ_LABEL
 
 
 @dataclass
@@ -242,42 +239,36 @@ class ProgressTracker:
 
     def record(self, name: str, arguments: str) -> None:
         path = _tool_arg(arguments, "path")
-        new_path = _tool_arg(arguments, "new_path")
         memory = _memory_label(name, arguments)
         if memory:
             item = ProgressItem(memory)
         elif name == "show_file":
             item = ProgressItem(f"展示文件{_short(path or '文件', 60)}")
-        elif name == "read_file":
-            item = ProgressItem(f"阅读文档{_short(path or '文件', 60)}")
         elif name == "run_command":
+            # 模型写了理由就显示理由，没有才退回显示命令本身
+            reason = _tool_arg(arguments, "reason")
+            if reason:
+                item = ProgressItem(_short(reason, 80))
+            else:
+                item = ProgressItem(
+                    "执行" + _short(_tool_arg(arguments, "command") or "命令", 80)
+                )
+        elif name == BOT_COMMAND_TOOL:
             item = ProgressItem(
-                "执行" + _short(_tool_arg(arguments, "command") or "命令", 80)
+                "执行指令" + _short(_tool_arg(arguments, "command") or "指令", 60)
             )
-        elif name == "write_file":
-            item = ProgressItem(f"创建文档{_short(path or '文件', 60)}")
-        elif name in {"append_file", "edit_file", "replace_lines"}:
-            item = ProgressItem(f"编辑文档{_short(path or '文件', 60)}")
-        elif name in {"copy_path", "rename_path"}:
-            item = ProgressItem(f"编辑文档{_short(new_path or path or '文件', 60)}")
-        elif name in {"delete_file", "delete_dir"}:
-            item = ProgressItem(f"删除{_short(path or '文件', 60)}")
-        elif name == "create_dir":
-            item = ProgressItem(f"创建目录{_short(path or '目录', 60)}")
-        elif name == "list_files":
-            item = ProgressItem("查看文件列表")
-        elif name == "workspace_usage":
-            item = ProgressItem("查看空间占用")
-        elif name == "web_search":
-            item = ProgressItem(f"搜索“{_short(_tool_arg(arguments, 'query'), 40)}”")
-        elif name == "web_fetch":
-            item = ProgressItem(f"抓取网页：{_short(_tool_arg(arguments, 'url'), 60)}")
         elif name == "save_attachment":
             item = ProgressItem("保存附件")
         elif name == "send_file":
             item = ProgressItem(f"发送文件：{_short(path, 40)}")
+        elif name == IMAGE_TOOL_NAME:
+            prompt = _tool_arg(arguments, "prompt") or "图片"
+            item = ProgressItem(f"生成图片：{_short(prompt, 40)}")
+        elif name == VIEW_IMAGE_TOOL:
+            item = ProgressItem(f"查看图片{_short(path or '图片', 60)}")
         else:
-            item = ProgressItem(f"调用 {name}")
+            # 未知工具统一用中文描述，不给用户看英文工具 id
+            item = ProgressItem("调用工具")
         self.items.append(item)
         self._last = item
 
@@ -286,69 +277,16 @@ class ProgressTracker:
         """最近一次工具调用的简短描述。"""
         return self._last.label if self._last is not None else ""
 
-    def render(self) -> str:
-        lines = [f"[{_short(item.label, 80)}]" for item in self.items[-8:]]
+    def render(self, *, limit: int | None = None, max_items: int | None = None) -> str:
+        """渲染调用链；实时展示用短版，最终消息用完整版。"""
+        cap = MAX_PROGRESS_CHARS if limit is None else limit
+        items = self.items if max_items is None else self.items[-max_items:]
+        lines = [f"[{item.label}]" for item in items]
         text = "\n".join(lines)
-        if len(text) > MAX_PROGRESS_CHARS:
-            text = text[: MAX_PROGRESS_CHARS - 1].rstrip() + "…"
+        if len(text) > cap:
+            text = text[: cap - 1].rstrip() + "…"
         return text
 
-
-def _sniff_image_mime(data: bytes, *candidates: str) -> str:
-    """优先按文件头判断图片类型，拿不准时返回空字符串而不是猜 jpeg。"""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    if data.startswith(b"BM"):
-        return "image/bmp"
-    for value in candidates:
-        mime = str(value or "").split(";")[0].strip().lower()
-        if mime in SUPPORTED_IMAGE_MIMES:
-            return mime
-    return ""
-
-
-SUPPORTED_IMAGE_MIMES = {
-    "image/png",
-    "image/jpeg",
-    "image/jpg",
-    "image/webp",
-    "image/gif",
-    "image/bmp",
-}
-IMAGE_SHRINK_BYTES = 1_200_000
-IMAGE_MAX_SIDE = 1600
-
-
-def _prepare_image(data: bytes, mime: str) -> tuple[bytes, str]:
-    """统一成模型支持的图片格式；体积过大时压缩成 JPEG。"""
-    if mime == "image/jpg":
-        mime = "image/jpeg"
-    small_enough = len(data) <= IMAGE_SHRINK_BYTES
-    if mime in SUPPORTED_IMAGE_MIMES and small_enough:
-        return data, mime
-    if Image is None:
-        return (data, mime) if mime in SUPPORTED_IMAGE_MIMES else (b"", "")
-    try:
-        with Image.open(io.BytesIO(data)) as img:
-            converted = img.convert("RGB")
-            converted.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
-            buffer = io.BytesIO()
-            converted.save(buffer, format="JPEG", quality=85, optimize=True)
-            result = buffer.getvalue()
-        if not result:
-            return b"", ""
-        if mime in SUPPORTED_IMAGE_MIMES and len(result) >= len(data):
-            return data, mime
-        return result, "image/jpeg"
-    except Exception:
-        logger.warning("图片转码失败，已跳过", exc_info=True)
-        return b"", ""
 
 SEND_FILE_SCHEMA = {
     "type": "function",
@@ -373,9 +311,12 @@ SAVE_ATTACHMENT_SCHEMA = {
     "function": {
         "name": "save_attachment",
         "description": (
-            "把当前可处理附件（文档、图片、语音等，含刚上传的附件）下载到私有空间。"
+            "把用户发来的附件（图片、文件，不含语音）完整下载到私有空间，不做截断。"
             "index 从 1 开始，对应提示中的[可处理附件]列表；"
             "path 省略时使用原文件名，overwrite=true 可覆盖同名文件。"
+            "空间不足（已用空间 + 附件大小 > 总空间）时会直接报错，不会写入半个文件。"
+            "要先看图片或解析文件，必须先用本工具下载，再用 view_image 查看图片、"
+            "或用 run_command 读取文件，附件内容不会自动出现在上下文里。"
         ),
         "parameters": {
             "type": "object",
@@ -395,76 +336,96 @@ SAVE_ATTACHMENT_SCHEMA = {
     },
 }
 
-SETTINGS_TOOL_NAME = "update_settings"
-SETTINGS_SCHEMA = {
+VIEW_IMAGE_SCHEMA = {
     "type": "function",
     "function": {
-        "name": SETTINGS_TOOL_NAME,
+        "name": VIEW_IMAGE_TOOL,
         "description": (
-            "修改当前会话的对话设置。仅当用户明确要求更改设置时调用，"
-            "不要因为用户描述偏好或假设而主动调整。"
-            "群聊中只有群主、群管理员或 Bot 管理员可以修改本群设置；"
-            "progress、stream、thinking_show 仅私聊有效。"
-            "修改后从下一条消息开始生效，回复时不要提及工具名称。"
+            "查看私有空间中的图片：读取指定图片并放进你这边的上下文，"
+            "之后就能看到画面内容（会自动压缩到模型可读的大小）。"
+            "只能看私有空间里的文件，用户发来的图片要先 save_attachment 下载。"
+            "返回图片的路径、尺寸与大小说明。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "setting": {
+                "path": {
                     "type": "string",
-                    "enum": [
-                        "progress",
-                        "markdown",
-                        "thinking",
-                        "thinking_show",
-                        "stream",
-                        "length",
-                        "context",
-                    ],
-                    "description": (
-                        "progress=过程显示，markdown=Markdown 渲染，"
-                        "thinking=思考强度，thinking_show=思考内容显示，"
-                        "stream=流式输出，length=单次输出上限，context=上下文预算"
-                    ),
-                },
-                "value": {
-                    "type": "string",
-                    "description": (
-                        "目标值：progress 用 off/on/default；"
-                        "markdown/stream/thinking_show 用 on/off/default；"
-                        "thinking 用 off/low/medium/high/max/default；"
-                        "length/context 用数字或 32k/default"
-                    ),
-                },
-            },
-            "required": ["setting", "value"],
-        },
-    },
-}
-
-MINECRAFT_TOOL_NAME = "minecraft_status"
-MINECRAFT_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": MINECRAFT_TOOL_NAME,
-        "description": (
-            "查询 Minecraft Java 版服务器状态：延迟、版本、在线人数与 MOTD，支持 SRV 记录。"
-            "用户询问某个服务器是否在线、人数、版本或 MOTD 时调用；"
-            "仅支持公网地址，address 可带端口。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "address": {
-                    "type": "string",
-                    "description": "服务器地址，如 mc.hypixel.net 或 play.example.com:25565",
+                    "description": "图片在私有空间中的相对路径",
                 }
             },
-            "required": ["address"],
+            "required": ["path"],
         },
     },
 }
 
+BOT_COMMAND_TOOL = "bot_command"
+BOT_COMMAND_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": BOT_COMMAND_TOOL,
+        "description": (
+            "执行 CXBot 自身的聊天指令，写法与用户直接发送的指令完全一致（以 / 开头），"
+            "例如 /motd mc.hypixel.net、/thinking high、/progress on、/welcome on。"
+            "权限与用户本人完全一致：群聊中只有群主、群管理员或 Bot 管理员能修改本群设置，"
+            "管理员指令不对模型开放；权限不足时指令会直接返回拒绝原因，"
+            "如实转告用户即可，不要想办法绕过。"
+            "适合在用户明确要求时替用户改设置，或查询服务器状态、空间占用、额度与版本；"
+            "不要因为用户描述偏好或假设而主动调整。修改从下一条消息开始生效，"
+            "回复时不要提及工具名称。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": (
+                        "完整的指令文本，与用户发送的一致，例如 /progress on、"
+                        "/thinking high、/welcome prompt 群规在公告里、/motd mc.hypixel.net"
+                    ),
+                }
+            },
+            "required": ["command"],
+        },
+    },
+}
+
+# 模型可代发的指令（首个词），其余指令一律不开放给模型
+MODEL_COMMANDS = {
+    "/progress",
+    "/过程",
+    "/markdown",
+    "/md",
+    "/渲染",
+    "/thinking",
+    "/思考",
+    "/stream",
+    "/流式",
+    "/length",
+    "/输出",
+    "/长度",
+    "/context",
+    "/上下文",
+    "/model",
+    "/模型",
+    "/切换模型",
+    "/welcome",
+    "/欢迎语",
+    "/群欢迎",
+    "/入群欢迎",
+    "/motd",
+    "/quota",
+    "/额度",
+    "/workspace",
+    "/空间",
+    "/files",
+    "/文件",
+    "/about",
+    "/关于",
+    "/version",
+    "/版本",
+    "/id",
+}
 
 
 class ChatHandler:
@@ -479,7 +440,6 @@ class ChatHandler:
         preferences: PreferenceStore,
         reset_codes: ResetCodeStore,
         admins: AdminStore,
-        web: WebTools,
         image: ImageClient,
         asr: ASRClient,
         blocks: BlockStore | None = None,
@@ -496,14 +456,12 @@ class ChatHandler:
         self._preferences = preferences
         self._reset_codes = reset_codes
         self._admins = admins
-        self._web = web
         self._image = image
         self._asr = asr
         self._blocks = blocks or BlockStore(config.block_file)
         self._console = console
         self._updater = updater
-        self._continuations = continuations or ContinuationStore()
-        self._needs_continue: set[str] = set()
+        self._continuations = continuations or ContinuationStore(contexts)
         self._commands = CommandRouter(
             config,
             quota,
@@ -513,6 +471,7 @@ class ChatHandler:
             workspace,
             self._blocks,
             updater=updater,
+            contexts=contexts,
         )
         self._pending_uploads: dict[str, PendingUploads] = {}
         self._group_events_seen: dict[str, float] = {}
@@ -568,28 +527,71 @@ class ChatHandler:
         except asyncio.CancelledError:
             return
         if exc is not None:
-            # 异常中断时也要收尾流式消息并写入上下文，避免留下空消息或失忆
+            # 异常中断时也要收尾流式消息并写下兜底说明，避免留下空回复
             if state.close_callback is not None:
                 async def finalize_crashed() -> None:
                     with contextlib.suppress(Exception):
                         await state.close_callback()
-                    if not state.context_written and state.history_text:
-                        self._contexts.append_turn(
-                            key,
-                            state.history_text,
-                            state.answer or "（本次回复异常中断）",
-                        )
-                        state.context_written = True
+                    self._close_task_on_error(key, state)
 
                 asyncio.create_task(finalize_crashed())
-            elif not state.context_written and state.history_text:
-                self._contexts.append_turn(
-                    key,
-                    state.history_text,
-                    state.answer or "（本次回复异常中断）",
-                )
-                state.context_written = True
+            else:
+                self._close_task_on_error(key, state)
             logger.error("处理消息失败：%s", key, exc_info=exc)
+
+    def _close_task_on_error(self, key: str, state: RunState) -> None:
+        """异常中断时把已生成内容写进上下文，并把任务标记为已取消。"""
+        if not state.task_id or state.context_written:
+            return
+        text = (
+            state.generated
+            or state.answer
+            or state.partial
+            or "（本次回复异常中断）"
+        )
+        self._save_assistant_text(
+            key, state.task_id, text, row_id=state.assistant_row
+        )
+        self._contexts.finish_task(state.task_id, TASK_CANCELLED)
+        state.context_written = True
+
+    def _save_assistant_text(
+        self,
+        key: str,
+        task_id: str,
+        text: str,
+        *,
+        row_id: int = 0,
+        reasoning: str | None = None,
+    ) -> None:
+        """把助手正文写进任务：有行号就更新那一行，否则追加一条。"""
+        if not task_id:
+            return
+        if row_id:
+            self._contexts.update_assistant(row_id, text, reasoning=reasoning)
+        elif text:
+            self._contexts.append(
+                key, task_id, {"role": "assistant", "content": text}
+            )
+
+    def _append_turn_message(
+        self, key: str, task_id: str, message: dict
+    ) -> dict:
+        """工具链消息随写随存（不等任务结束），返回真正要放进上下文的那条。"""
+        if not task_id:
+            return message
+        role = str(message.get("role") or "")
+        if role == "tool":
+            shown = self._contexts.append_tool(
+                key,
+                task_id,
+                str(message.get("tool_call_id") or ""),
+                str(message.get("name") or ""),
+                str(message.get("content") or ""),
+            )
+            return {**message, "content": shown}
+        self._contexts.append(key, task_id, message)
+        return message
 
     async def _cancel_current(self, event: MessageEvent) -> None:
         """取消当前会话所有任务；非流式任务先把已生成内容补发出来。"""
@@ -612,17 +614,24 @@ class ChatHandler:
             if state.close_callback is not None:
                 with contextlib.suppress(Exception):
                     await state.close_callback()
+        # 取消也要把已生成、还没发出的内容写进任务，模型不会失忆
+        for state in states:
+            if state.context_written or not state.task_id:
+                continue
+            cancelled_text = (
+                state.generated
+                or state.answer
+                or state.partial
+                or "（用户取消了本次回复）"
+            )
+            self._save_assistant_text(
+                key, state.task_id, cancelled_text, row_id=state.assistant_row
+            )
+            self._contexts.finish_task(state.task_id, TASK_CANCELLED)
+            state.context_written = True
         winner = max(states, key=lambda item: (len(item.answer), len(item.partial)))
         partial = winner.partial
         streamed = any(state.streaming for state in states)
-        # 取消也要写入上下文，避免模型“失忆”；只记录同一轮已下发的部分
-        if not winner.context_written and winner.history_text:
-            self._contexts.append_turn(
-                key,
-                winner.history_text,
-                winner.answer or "（用户取消了本次回复）",
-            )
-            winner.context_written = True
         max_replies = (
             MAX_CHUNKS if event.kind == "group" else MAX_C2C_PASSIVE_REPLIES
         )
@@ -680,16 +689,12 @@ class ChatHandler:
             markdown_on = await self._preferences.get(key, "markdown") != "off"
             item = self._continuations.take(key, chunk_limit, markdown=markdown_on)
             if item is None:
-                needs = key in getattr(self, "_needs_continue", set())
-                logger.info(
-                    "继续请求：无续传文本，needs_continue=%s", needs
-                )
-                if needs:
+                pending = self._contexts.pending_task(key)
+                logger.info("继续请求：无续传文本，待继续任务=%s", pending or "无")
+                if pending:
                     await self._continue_generation(event, key, state)
                     return
-                await self._reply(
-                    event, "没有需要继续的内容，或已超过 1 小时。"
-                )
+                await self._reply(event, "没有需要继续的内容。")
                 return
             chunk, rest = item
             content = chunk + (CONTINUE_HINT if rest else "")
@@ -715,7 +720,6 @@ class ChatHandler:
             self._contexts.reset(target)
             self._pending_uploads.pop(target, None)
             self._continuations.clear(target)
-            self._mark_needs_continue(target, False)
             logger.info("清空上下文：%s", target)
             if target == key:
                 await self._reply(event, "上下文已清空，我们重新开始吧。")
@@ -767,7 +771,7 @@ class ChatHandler:
 
         unlimited = self._admins.is_admin(event.user_openid)
         output_limit = await self._output_limit(key)
-        context_limit = await self._context_limit(key, unlimited)
+        context_limit = await self._context_limit(key)
         if unlimited:
             remaining = output_limit
             logger.info("管理员不限额度：%s", event.user_openid)
@@ -779,15 +783,10 @@ class ChatHandler:
                 return
             remaining = min(remaining, output_limit)
 
-        images = await self._load_images(event)
-        doc_blocks, doc_errors = await self._load_documents(event)
         voice_texts, voice_errors = await self._load_voices(event)
+        voice_texts = self._merge_pending_uploads(key, event, voice_texts)
 
-        images, doc_blocks, voice_texts = self._merge_pending_uploads(
-            key, event, images, doc_blocks, voice_texts
-        )
-
-        if not text and not images and not doc_blocks and not voice_texts:
+        if not text and not voice_texts and not event.forward_items:
             if event.voice_attachments:
                 reason = (
                     voice_errors[0]
@@ -795,32 +794,18 @@ class ChatHandler:
                     else "语音识别失败，请重试或直接发文字。"
                 )
                 await self._reply(event, reason)
-            elif event.document_attachments:
-                reason = doc_errors[0] if doc_errors else "未提取到文本"
-                await self._reply(event, f"文档解析失败：{reason}")
-            elif event.image_attachments:
-                await self._reply(event, "图片接收失败，请重新发送。")
+            elif event.file_attachments:
+                await self._reply(event, "附件接收失败，请重新发送。")
             else:
                 await self._reply(event, "消息为空。")
             return
 
-        if text:
-            prompt_text = text
-        elif doc_blocks and images:
-            prompt_text = "请阅读我发送的文档和图片。"
-        elif doc_blocks:
-            prompt_text = "请阅读并总结我发送的文档。"
-        elif images:
-            prompt_text = "请描述这张图片。"
-        else:
-            prompt_text = ""
+        prompt_text = text
         if voice_texts:
-            transcripts = "\n".join(f"[语音]{item}" for item in voice_texts)
+            transcripts = "\n".join(f"[语音转写]{item}" for item in voice_texts)
             prompt_text = (
                 f"{prompt_text}\n\n{transcripts}" if prompt_text else transcripts
             )
-        if doc_blocks:
-            prompt_text = f"{prompt_text}\n\n" + "\n\n".join(doc_blocks)
         attachment_note = self._attachment_note(event)
         if attachment_note:
             prompt_text = (
@@ -828,15 +813,33 @@ class ChatHandler:
                 if prompt_text
                 else attachment_note
             )
+        if not prompt_text:
+            prompt_text = (
+                "请看下面这段合并转发记录。"
+                if event.forward_items
+                else "请看下我发的附件。"
+            )
 
-        messages = self._contexts.load(key, max_tokens=context_limit) + [
-            {"role": "user", "content": self._user_content(prompt_text, images)}
-        ]
-        history_text = self._history_text(
-            text, len(images), len(doc_blocks), voice_texts
+        # 引用与合并转发：作为附加说明随任务 ID 一起写进用户输入
+        notes: list[str] = []
+        if event.quote_msg_id:
+            notes.append(self._quote_note(key, event.quote_msg_id))
+        if event.forward_items:
+            notes.append(
+                format_forward_block(event.forward_items, sender=event.user_openid)
+            )
+        # 新任务：分配任务 ID，用户输入（时间 / 用户 / 任务 / 引用说明）立刻入库
+        task_id = self._contexts.new_task(
+            key,
+            prompt_text,
+            user_id=event.user_openid,
+            msg_id=event.msg_id,
+            notes=notes,
         )
         if state is not None:
-            state.history_text = history_text
+            state.task_id = task_id
+        # 生成一律以服务端存储为准（已包含本次用户输入）
+        messages = self._contexts.load(key, max_tokens=context_limit)
 
         thinking = await self._preferences.get(key, "thinking")
         thinking_enabled, reasoning_effort = self._thinking_params(thinking)
@@ -862,7 +865,7 @@ class ChatHandler:
                         remaining,
                         thinking_enabled,
                         reasoning_effort,
-                        history_text,
+                        task_id,
                         tools=c2c_tools,
                         reply_seq={"next": 1, "reserve": 1},
                         unlimited=unlimited,
@@ -879,7 +882,7 @@ class ChatHandler:
                         await console.clear_live(key)
                 return
             try:
-                answer, ok = await self._stream_reply(
+                await self._stream_reply(
                     event,
                     messages,
                     remaining,
@@ -903,7 +906,7 @@ class ChatHandler:
                     remaining,
                     thinking_enabled,
                     reasoning_effort,
-                    history_text,
+                    task_id,
                     tools=c2c_tools,
                     reply_seq={"next": 1, "reserve": 1},
                     unlimited=unlimited,
@@ -913,18 +916,13 @@ class ChatHandler:
                     progress_mode=progress_mode,
                     thinking_display=thinking_display,
                     run_state=state,
+                    fallback=FALLBACK_REPLY,
                     model_id=model_id,
                 )
                 return
             finally:
                 if console is not None:
                     await console.clear_live(key)
-            if ok and answer:
-                self._contexts.append_turn(
-                    key, history_text, answer, max_tokens=context_limit
-                )
-                if state is not None:
-                    state.context_written = True
             return
 
         # 群聊不支持流式，走普通分条回复；工作空间与沙箱按群共享
@@ -937,7 +935,7 @@ class ChatHandler:
                 remaining,
                 thinking_enabled,
                 reasoning_effort,
-                history_text,
+                task_id,
                 tools=group_tools,
                 reply_seq={"next": 1, "reserve": 1},
                 unlimited=unlimited,
@@ -947,21 +945,37 @@ class ChatHandler:
                 progress_mode=progress_mode,
                 thinking_display=thinking_display,
                 run_state=state,
+                fallback=FALLBACK_REPLY,
                 model_id=model_id,
             )
         finally:
             if console is not None:
                 await console.clear_live(key)
 
-    def _mark_needs_continue(self, key: str, needed: bool) -> None:
-        store = getattr(self, "_needs_continue", None)
-        if store is None:
-            store = set()
-            self._needs_continue = store
+    def _mark_needs_continue(
+        self, key: str, needed: bool, task_id: str = ""
+    ) -> None:
+        """把任务标记为「还没写完，等 /继续」或清除标记（落库，重启不丢）。"""
         if needed:
-            store.add(key)
+            if task_id:
+                self._contexts.set_task_status(key, task_id, "truncated")
         else:
-            store.discard(key)
+            self._contexts.clear_pending(key)
+
+    def _quote_note(self, key: str, quote_msg_id: str) -> str:
+        """用户引用了某条消息：定位它属于哪个任务、哪一侧发的。"""
+        found = self._contexts.find_by_msg_id(key, quote_msg_id)
+        if not found:
+            return (
+                "[用户引用了一条消息，但这条消息不在当前上下文范围内，"
+                "你看不到它的内容，不要猜测被引用的内容]"
+            )
+        role = "用户" if found.get("role") == "user" else "助手"
+        snippet = _short(found.get("content") or "", 200)
+        return (
+            f"[用户引用了任务 {found.get('task_id') or '未知'} 的{role}消息："
+            f"{snippet}]"
+        )
 
     async def handle_group_event(
         self, event_type: str, data: dict, event_id: str = ""
@@ -997,7 +1011,7 @@ class ChatHandler:
             instruction = (
                 "你刚被拉进这个 QQ 群。请直接写一段要发到群里的自我介绍和欢迎语："
                 "说明你是谁（CXBot）以及能为群友做什么，例如日常问答、AI 画图、"
-                "查询 Minecraft 服务器、网页搜索、读写文件与执行命令；"
+                "查询 Minecraft 服务器、联网抓取、读写文件与执行命令；"
                 "语气自然友好，控制在 150 字以内，不要用列表，不要提及模型名称、"
                 "API、系统提示或内部实现，也不要声称拥有未提供的功能。"
             )
@@ -1027,7 +1041,7 @@ class ChatHandler:
 
         model_id = await self._preferences.get(context_key, "model")
         try:
-            context_limit = await self._context_limit(context_key, False)
+            context_limit = await self._context_limit(context_key)
             history = self._contexts.load(context_key, max_tokens=context_limit)
             messages = list(history) + [{"role": "user", "content": instruction}]
             text, _usage = await self._llm.chat(
@@ -1100,10 +1114,10 @@ class ChatHandler:
                 await self._reply(event, reason)
                 return
             remaining = min(remaining, await self._output_limit(key))
-        context_limit = await self._context_limit(key, unlimited)
+        context_limit = await self._context_limit(key)
         history = self._contexts.load(key, max_tokens=context_limit)
         if not history:
-            self._mark_needs_continue(key, False)
+            self._contexts.clear_pending(key)
             await self._reply(event, "没有可以继续的内容。")
             return
 
@@ -1111,7 +1125,33 @@ class ChatHandler:
             "请从你上一条回复被截断的位置继续写，不要重复已发送的内容，"
             "也不要重新开头。"
         )
-        messages = history + [{"role": "user", "content": prompt}]
+        # /继续 沿用待继续任务的 ID，不重新分配任务
+        task_id = self._contexts.pending_task(key)
+        if task_id:
+            self._contexts.append(
+                key,
+                task_id,
+                {
+                    "role": "user",
+                    "content": format_user_entry(
+                        prompt,
+                        user_id=event.user_openid,
+                        task_id=task_id,
+                        notes=["[/继续：接上一次被截断的回复往下写]"],
+                    ),
+                },
+            )
+        else:
+            task_id = self._contexts.new_task(
+                key,
+                prompt,
+                user_id=event.user_openid,
+                msg_id=event.msg_id,
+                notes=["[/继续：接上一次被截断的回复往下写]"],
+            )
+        if state is not None:
+            state.task_id = task_id
+        messages = self._contexts.load(key, max_tokens=context_limit)
         thinking = await self._preferences.get(key, "thinking")
         thinking_enabled, reasoning_effort = self._thinking_params(thinking)
         progress_mode = self._progress_mode(
@@ -1120,7 +1160,7 @@ class ChatHandler:
         thinking_display = await self._preferences.get(key, "reasoning") == "on"
         markdown_on = await self._preferences.get(key, "markdown") != "off"
         model_id = await self._preferences.get(key, "model")
-        self._mark_needs_continue(key, False)
+        self._contexts.clear_pending(key)
         console = getattr(self, "_console", None)
 
         if event.kind == "c2c":
@@ -1135,7 +1175,7 @@ class ChatHandler:
                         remaining,
                         thinking_enabled,
                         reasoning_effort,
-                        "（继续）",
+                        task_id,
                         tools=tools,
                         reply_seq={"next": 1, "reserve": 1},
                         unlimited=unlimited,
@@ -1153,7 +1193,7 @@ class ChatHandler:
                         await console.clear_live(key)
                 return
             try:
-                answer, ok = await self._stream_reply(
+                await self._stream_reply(
                     event,
                     messages,
                     remaining,
@@ -1177,7 +1217,7 @@ class ChatHandler:
                     remaining,
                     thinking_enabled,
                     reasoning_effort,
-                    "（继续）",
+                    task_id,
                     tools=tools,
                     reply_seq={"next": 1, "reserve": 1},
                     unlimited=unlimited,
@@ -1194,10 +1234,6 @@ class ChatHandler:
             finally:
                 if console is not None:
                     await console.clear_live(key)
-            if ok and answer:
-                self._contexts.append_turn(
-                    key, "（继续）", answer, max_tokens=context_limit
-                )
             return
 
         group_tools = self._tool_schemas()
@@ -1209,7 +1245,7 @@ class ChatHandler:
                 remaining,
                 thinking_enabled,
                 reasoning_effort,
-                "（继续）",
+                task_id,
                 tools=group_tools,
                 reply_seq={"next": 1, "reserve": 1},
                 unlimited=unlimited,
@@ -1254,81 +1290,6 @@ class ChatHandler:
             logger.warning("附件超过大小上限，已跳过：%s", url)
             return None
         return data, content_type
-
-    async def _load_images(self, event: MessageEvent) -> list[str]:
-        """下载消息中的图片并转成 data URL，供多模态模型直接读取。"""
-        attachments = event.image_attachments[: self._config.image_max_count]
-        images: list[str] = []
-        for item in attachments:
-            url = str(item.get("url") or "").strip()
-            if not url:
-                continue
-            downloaded = await self._download_attachment(
-                url, self._config.image_max_bytes
-            )
-            if downloaded is None:
-                continue
-            data, content_type = downloaded
-            mime = _sniff_image_mime(
-                data, content_type, str(item.get("content_type") or "")
-            )
-            data, mime = await asyncio.to_thread(_prepare_image, data, mime)
-            if not mime or not data:
-                logger.warning("附件不是可识别的图片，已跳过：%s", url)
-                continue
-            encoded = base64.b64encode(data).decode("ascii")
-            images.append(f"data:{mime};base64,{encoded}")
-        return images
-
-    async def _load_documents(
-        self, event: MessageEvent
-    ) -> tuple[list[str], list[str]]:
-        """下载并提取文档文本，返回 (文档块, 错误信息)。"""
-        attachments = event.document_attachments[: self._config.document_max_count]
-        blocks: list[str] = []
-        errors: list[str] = []
-        remaining = self._config.document_max_chars
-
-        for item in attachments:
-            url = str(item.get("url") or "").strip()
-            if not url:
-                continue
-            filename = Path(str(item.get("filename") or "document")).name or "document"
-            downloaded = await self._download_attachment(
-                url, self._config.document_max_bytes
-            )
-            if downloaded is None:
-                errors.append(f"{filename} 下载失败")
-                continue
-
-            data, header_type = downloaded
-            try:
-                text = await asyncio.to_thread(
-                    extract_text,
-                    filename,
-                    data,
-                    str(item.get("content_type") or header_type or ""),
-                )
-            except DocumentError as exc:
-                errors.append(f"{filename}：{exc}")
-                continue
-            except Exception:
-                logger.exception("文档解析异常：%s", filename)
-                errors.append(f"{filename} 解析失败")
-                continue
-
-            text = text.strip()
-            if not text:
-                errors.append(f"{filename} 未提取到文本")
-                continue
-            if len(text) > remaining:
-                text = text[:remaining].rstrip() + "\n…（文档内容已截断）"
-            blocks.append(f"[文档：{filename}]\n{text}")
-            remaining -= len(text)
-            if remaining <= 0:
-                break
-
-        return blocks, errors
 
     async def _load_voices(
         self, event: MessageEvent
@@ -1393,20 +1354,16 @@ class ChatHandler:
 
     async def _handle_attachment_only(self, event: MessageEvent, key: str) -> None:
         """只发文件/图片时先提示上传成功，内容暂存到下一次提示词。"""
-        count = len(event.image_attachments) + len(event.document_attachments)
+        count = len(event.file_attachments)
         await self._reply(
             event, f"[{count}个文件上传成功，请继续上传或发送提示词]"
         )
-
-        images = await self._load_images(event)
-        doc_blocks, _ = await self._load_documents(event)
+        # 附件内容不再自动读取：只把清单交给模型，由模型自己下载后再看
         voice_texts, _ = await self._load_voices(event)
         self._add_pending_uploads(
             key,
-            images=images,
-            document_blocks=doc_blocks,
             voice_texts=voice_texts,
-            attachments=event.attachments,
+            attachments=event.file_attachments,
         )
         logger.info("暂存附件：%s，%d 个", key, count)
 
@@ -1414,8 +1371,6 @@ class ChatHandler:
         self,
         key: str,
         *,
-        images: list[str],
-        document_blocks: list[str],
         voice_texts: list[str],
         attachments: list[dict],
     ) -> None:
@@ -1440,10 +1395,6 @@ class ChatHandler:
                 )
                 self._pending_uploads.pop(oldest, None)
 
-        pending.images = (pending.images + images)[-self._config.image_max_count :]
-        pending.document_blocks = (
-            pending.document_blocks + document_blocks
-        )[-self._config.document_max_count :]
         pending.voice_texts = (
             pending.voice_texts + voice_texts
         )[-self._config.voice_max_count :]
@@ -1465,46 +1416,28 @@ class ChatHandler:
         self,
         key: str,
         event: MessageEvent,
-        images: list[str],
-        doc_blocks: list[str],
         voice_texts: list[str],
-    ) -> tuple[list[str], list[str], list[str]]:
+    ) -> list[str]:
+        """把上一轮只发附件时暂存的清单合并进本轮。"""
         pending = self._take_pending_uploads(key)
         if pending is None:
-            return images, doc_blocks, voice_texts
-
-        images = (pending.images + images)[-self._config.image_max_count :]
-        doc_blocks = self._limit_document_blocks(
-            (pending.document_blocks + doc_blocks)[
-                -self._config.document_max_count :
-            ],
-            self._config.document_max_chars,
-        )
+            return voice_texts
         voice_texts = (pending.voice_texts + voice_texts)[
             -self._config.voice_max_count :
         ]
-        event.attachments = pending.attachments + event.attachments
-        return images, doc_blocks, voice_texts
-
-    @staticmethod
-    def _limit_document_blocks(blocks: list[str], limit: int) -> list[str]:
-        result: list[str] = []
-        remaining = limit
-        for block in blocks:
-            if remaining <= 0:
-                break
-            if len(block) > remaining:
-                block = block[:remaining].rstrip() + "\n…（文档内容已截断）"
-            result.append(block)
-            remaining -= len(block)
-        return result
+        event.attachments = (pending.attachments + event.attachments)[
+            -MAX_PENDING_ATTACHMENTS :
+        ]
+        return voice_texts
 
     @staticmethod
     def _attachment_note(event: MessageEvent) -> str:
-        if not event.attachments:
+        """[可处理附件] 清单：序号与 save_attachment 的 index 一一对应（不含语音）。"""
+        items = event.file_attachments
+        if not items:
             return ""
         lines = ["[可处理附件]"]
-        for index, item in enumerate(event.attachments[:10], 1):
+        for index, item in enumerate(items[:10], 1):
             name = Path(str(item.get("filename") or "")).name
             if not name:
                 name = f"attachment_{index}"
@@ -1514,42 +1447,15 @@ class ChatHandler:
             except (TypeError, ValueError):
                 size_text = ""
             lines.append(f"{index}. {attachment_kind(item)}：{name}{size_text}")
-        if len(event.attachments) > 10:
+        if len(items) > 10:
             lines.append("…（更多附件已省略）")
+        lines.append(
+            "（附件内容不会自动进上下文：先 save_attachment 下载到工作空间，"
+            "图片再用 view_image 查看，其他文件用 run_command 读取）"
+        )
         return "\n".join(lines)
 
-    @staticmethod
-    def _user_content(text: str, images: list[str]) -> str | list[dict]:
-        if not images:
-            return text
-        parts: list[dict] = []
-        if text:
-            parts.append({"type": "text", "text": text})
-        parts.extend(
-            {"type": "image_url", "image_url": {"url": image}} for image in images
-        )
-        return parts
 
-    @staticmethod
-    def _history_text(
-        text: str,
-        image_count: int,
-        document_count: int = 0,
-        voice_texts: list[str] | None = None,
-    ) -> str:
-        notes: list[str] = []
-        if image_count:
-            notes.append(f"附图 {image_count} 张")
-        if document_count:
-            notes.append(f"附文档 {document_count} 个")
-        content = text
-        if voice_texts:
-            transcript = "\n".join(f"[语音]{item}" for item in voice_texts)
-            content = f"{content}\n{transcript}" if content else transcript
-        if not notes:
-            return content
-        note = f"（{'，'.join(notes)}）"
-        return f"{content}{note}" if content else note
 
     # ---------- 单聊：流式 + 工具 ----------
 
@@ -1572,7 +1478,11 @@ class ChatHandler:
     ) -> tuple[str, bool]:
         """单聊流式回复，支持多轮工具调用、过程展示与断点续传。"""
         working = list(messages)
-        limit = output_limit or self._admin_output_tokens()
+        task_id = run_state.task_id if run_state is not None else ""
+        assistant_row = 0  # 本轮正在写的助手消息行号（流式正文随生成写库）
+        last_persist = 0.0
+        image_sink: list[tuple[str, str]] = []  # view_image 产出的 (路径, data URL)
+        limit = output_limit or self._default_output_tokens()
         tools = self._tool_schemas()
         reply_seq = {"next": 2}  # 1 留给流式消息
         content_type = "markdown" if markdown_enabled else "text"
@@ -1583,6 +1493,7 @@ class ChatHandler:
         body_limit = max(300, STREAM_SAFE_CHARS - len(CONTINUE_HINT) - 16)
         progress = None if progress_mode == "off" else ProgressTracker()
         full_answer = ""
+        generated_all = ""  # 本轮模型产出的全部正文（含超出展示上限的部分，落盘用）
         answer = ""
         body = ""
         started = False
@@ -1635,6 +1546,25 @@ class ChatHandler:
                 body += text[:room]
                 if run_state is not None:
                     run_state.partial = body
+
+        def persist_assistant(force: bool = False) -> None:
+            """把已生成的正文随时写库：被截断、被取消时也不丢内容。"""
+            nonlocal assistant_row, last_persist
+            if not task_id or not generated_all:
+                return
+            now = time.monotonic()
+            if not force and now - last_persist < 1.0:
+                return
+            last_persist = now
+            if not assistant_row:
+                assistant_row = self._contexts.open_assistant(
+                    event.context_key, task_id
+                )
+                if run_state is not None:
+                    run_state.assistant_row = assistant_row
+                if run_state is not None:
+                    run_state.generated = generated_all
+            self._contexts.update_assistant(assistant_row, generated_all)
 
         def segment_delivered_len() -> int:
             """当前正文缓冲区中已送达的正文长度（不含思考/过程标记）。"""
@@ -1734,7 +1664,9 @@ class ChatHandler:
                 if stream_msg_id:
                     kwargs["stream_msg_id"] = stream_msg_id
                 resp = await self._api.stream_c2c_message(
-                    event.user_openid, STREAM_PREFIX + part, **kwargs
+                    event.user_openid,
+                    STREAM_PREFIX + part,
+                    **kwargs,
                 )
                 if first:
                     stream_msg_id = str(resp.get("id") or "")
@@ -1750,6 +1682,10 @@ class ChatHandler:
                         run_state.streaming = True
                         run_state.stream_count = stream_count
                         run_state.next_seq = reply_seq["next"]
+                    if task_id:
+                        self._contexts.record_outbound_id(
+                            event.context_key, task_id, stream_msg_id
+                        )
                 last_flush = time.monotonic()
                 sent_len = base_len + len(part)
 
@@ -1786,46 +1722,71 @@ class ChatHandler:
         if run_state is not None:
             run_state.close_callback = cancel_close
 
+        async def rotate_stream() -> bool:
+            """结束当前流式消息并开新消息继续输出；已生成内容一律不丢。"""
+            nonlocal started, stream_msg_id, stream_started_at, base_len, sent_len
+            nonlocal index, body, delivered_answer_len, answer
+            part = body[base_len:]
+            closed = await close_stream(part)
+            if closed:
+                # 当前缓冲区已全部送达，结算正文并清空缓冲，
+                # 把因缓冲满暂存的内容接回新缓冲，让任务后续内容能继续下发，
+                # 而不是因长度上限被静默丢进 /继续。
+                delivered_answer_len += segment_delivered_len()
+                base_len = 0
+                sent_len = 0
+                body = ""
+                answer_spans.clear()
+                carried = "".join(skipped_parts)
+                skipped_parts.clear()
+                if carried:
+                    take = carried[:body_limit]
+                    body = take
+                    answer += take
+                    answer_spans.append((0, len(take)))
+                    if len(carried) > len(take):
+                        skipped_parts.append(carried[len(take) :])
+                if run_state is not None:
+                    run_state.partial = body
+            else:
+                # 关闭失败：以最后一次成功推送为准，保留未送达内容
+                base_len = sent_len
+            started = False
+            stream_msg_id = ""
+            stream_started_at = 0.0
+            index = 0
+            return closed
+
+        async def emit_progress(label: str) -> None:
+            """把一次工具调用写进过程展示。
+
+            单条流式消息装不下时另起一条继续发，优先把调用链发完，
+            任务报告随后再发；被动回复次数用尽时由收尾逻辑转成 /继续。
+            """
+            line = f"[{_short(label, 80)}]\n"
+            if len(body) + len(line) + 1 > body_limit and started:
+                closed = await rotate_stream()
+                if not closed:
+                    # 关闭失败时按原行为并入当前消息，不做截断以外的处理
+                    pass
+            if body and not body.endswith("\n"):
+                line = "\n" + line
+            if len(line) > body_limit:
+                line = line[:body_limit]
+            append_body(line)
+            await flush(force=True)
+
         async def flush(force: bool = False) -> None:
             async with flush_lock:
                 await _flush_locked(force)
 
         async def _flush_locked(force: bool = False) -> None:
-            nonlocal stream_broken, started, stream_msg_id, stream_started_at
-            nonlocal base_len, sent_len, index, body, delivered_answer_len, answer
+            nonlocal stream_broken
             if stream_broken:
                 return
             if started and time.monotonic() - stream_started_at > STREAM_MAX_SECONDS:
                 # 超过单条流式消息的更新时限（QQ 40034020）后结束当前消息
-                part = body[base_len:]
-                closed = await close_stream(part)
-                if closed:
-                    # 当前缓冲区已全部送达，结算正文并清空缓冲，
-                    # 把因缓冲满暂存的内容接回新缓冲，让任务后续内容能继续下发，
-                    # 而不是因长度上限被静默丢进 /继续。
-                    delivered_answer_len += segment_delivered_len()
-                    base_len = 0
-                    sent_len = 0
-                    body = ""
-                    answer_spans.clear()
-                    carried = "".join(skipped_parts)
-                    skipped_parts.clear()
-                    if carried:
-                        take = carried[:body_limit]
-                        body = take
-                        answer += take
-                        answer_spans.append((0, len(take)))
-                        if len(carried) > len(take):
-                            skipped_parts.append(carried[len(take):])
-                    if run_state is not None:
-                        run_state.partial = body
-                else:
-                    # 关闭失败：以最后一次成功推送为准，保留未送达内容
-                    base_len = sent_len
-                started = False
-                stream_msg_id = ""
-                stream_started_at = 0.0
-                index = 0
+                closed = await rotate_stream()
                 if closed:
                     # 懒创建：等有新内容时再开新的流式消息
                     return
@@ -1899,7 +1860,6 @@ class ChatHandler:
                 raise
 
         async def keep_alive() -> None:
-            nonlocal stream_broken
             if stream_broken:
                 return
             await flush(force=True)
@@ -1953,6 +1913,7 @@ class ChatHandler:
                                 nxt.cancel()
                                 with contextlib.suppress(BaseException):
                                     await nxt
+                        generated_all += delta
                         if len(full_answer) < MAX_FULL_ANSWER_CHARS:
                             full_answer += delta
                         if len(round_text) < MAX_FULL_ANSWER_CHARS:
@@ -1971,6 +1932,7 @@ class ChatHandler:
                             # 缓冲已满，剩余内容等换流后继续下发
                             skipped_parts.append(delta[len(chunk):])
                         await flush()
+                        persist_assistant()
             except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
                 llm_failed = True
                 logger.exception("流式生成失败：%s", event.user_openid)
@@ -2017,16 +1979,45 @@ class ChatHandler:
                 rounds_exhausted = True
                 logger.warning("工具调用轮数超限：%s", event.user_openid)
                 break
-            working.append(self._assistant_tool_message(round_text, state))
+            tool_message = self._assistant_tool_message(round_text, state)
+            working.append(tool_message)
+            if task_id:
+                # 本轮助手消息（正文 + 工具调用 + 思考）立刻入库，失败或取消也不丢
+                if not assistant_row:
+                    assistant_row = self._contexts.open_assistant(
+                        event.context_key, task_id
+                    )
+                    if run_state is not None:
+                        run_state.assistant_row = assistant_row
+                    self._contexts.update_assistant(
+                        assistant_row,
+                        str(tool_message.get("content") or ""),
+                        reasoning=state.reasoning_content or None,
+                        tool_calls=state.tool_calls,
+                    )
+                else:
+                    self._contexts.update_assistant(
+                        assistant_row,
+                        str(tool_message.get("content") or ""),
+                        reasoning=state.reasoning_content or None,
+                        tool_calls=state.tool_calls,
+                    )
+                assistant_row = 0  # 工具链结束后正文另起一条助手消息
+                if run_state is not None:
+                    run_state.assistant_row = 0
             if state.finish_reason == "length":
                 logger.warning("工具调用参数被截断：%s", event.user_openid)
                 for call in calls:
                     working.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": TRUNCATED_TOOL_RESULT,
-                        }
+                        self._append_turn_message(
+                            event.context_key,
+                            task_id,
+                            {
+                                "role": "tool",
+                                "tool_call_id": call["id"],
+                                "content": TRUNCATED_TOOL_RESULT,
+                            },
+                        )
                     )
                 _round += 1
                 continue
@@ -2041,10 +2032,9 @@ class ChatHandler:
                     await publish_live("tool", progress.render(), True)
                     label = progress.last_label
                     if label:
-                        # 过程信息只能追加在已下发内容之后，不能改写前缀
-                        sep = "" if not body or body.endswith("\n") else "\n"
-                        append_body(f"{sep}[{_short(label, 60)}]\n")
-                    await flush(force=True)
+                        # 过程信息只能追加在已下发内容之后，不能改写前缀；
+                        # 装不下时另起一条消息，优先把调用链发完
+                        await emit_progress(label)
                 if tool_name == SHOW_FILE_TOOL:
                     result = await run_tool_with_heartbeat(
                         show_file_to_user(arguments)
@@ -2057,17 +2047,34 @@ class ChatHandler:
                             arguments,
                             reply_seq,
                             unlimited=unlimited,
+                            image_sink=image_sink,
                         )
                     )
                 if run_state is not None:
                     run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
                 working.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": result,
-                    }
+                    self._append_turn_message(
+                        event.context_key,
+                        task_id,
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": result,
+                        },
+                    )
                 )
+            if image_sink:
+                # view_image 看到的图片随下一轮请求一起发给模型（图片本身不写库）
+                parts: list[dict] = []
+                for image_path, data_url in image_sink:
+                    parts.append(
+                        {"type": "text", "text": f"[查看图片 {image_path}]"}
+                    )
+                    parts.append(
+                        {"type": "image_url", "image_url": {"url": data_url}}
+                    )
+                working.append({"role": "user", "content": parts})
+                image_sink.clear()
             _round += 1
 
         had_answer = bool(full_answer)
@@ -2087,7 +2094,7 @@ class ChatHandler:
         if had_answer and len(full_answer) > len(answer):
             append_body(CONTINUE_HINT, STREAM_SAFE_CHARS)
         elif output_cut:
-            self._mark_needs_continue(event.context_key, True)
+            self._mark_needs_continue(event.context_key, True, task_id)
             if answer and not answer.endswith(("……", "。", "！", "？", "!", "?")):
                 append_body("……", STREAM_SAFE_CHARS)
         if markdown_enabled and body:
@@ -2111,6 +2118,7 @@ class ChatHandler:
                 start_seq=1 if stream_count == 0 else reply_seq["next"],
                 markdown=markdown_enabled,
                 record=False,
+                task_id=task_id,
             )
             if chunks:
                 delivered = max(0, len(tail) - len(unsent))
@@ -2150,13 +2158,39 @@ class ChatHandler:
         if rest_after:
             if markdown_enabled:
                 rest_after = tail_after(final_sent, rest_after)
-            self._continuations.put(event.context_key, rest_after)
+            self._continuations.put(event.context_key, rest_after, task_id=task_id)
             self._mark_needs_continue(event.context_key, False)
         elif output_cut:
-            self._mark_needs_continue(event.context_key, True)
+            self._mark_needs_continue(event.context_key, True, task_id)
 
         if run_state is not None:
             run_state.answer = sent_answer_text()
+
+        # 本轮最终正文入库（工具链与中间正文在发生时已逐条写库）；
+        # 被截断、没继续完的内容照存，避免模型丢上下文
+        stored_answer = generated_all or full_answer or answer
+        if run_state is not None:
+            run_state.generated = stored_answer
+        final_text = round_text or answer or stored_answer
+        if task_id:
+            if assistant_row:
+                self._contexts.update_assistant(
+                    assistant_row,
+                    final_text,
+                    reasoning=reasoning_text or None,
+                )
+            else:
+                self._contexts.append(
+                    event.context_key,
+                    task_id,
+                    {"role": "assistant", "content": final_text},
+                )
+            self._contexts.finish_task(
+                task_id,
+                "done" if not (llm_failed or rounds_exhausted) else TASK_CANCELLED,
+            )
+        if run_state is not None:
+            run_state.context_written = True
 
         ok = not (llm_failed or rounds_exhausted)
         return full_answer, ok
@@ -2165,10 +2199,9 @@ class ChatHandler:
         """当前可用的全部工具。"""
         return (
             self._workspace.schemas()
-            + self._web.schemas()
-            + [SEND_FILE_SCHEMA, SAVE_ATTACHMENT_SCHEMA]
+            + [SEND_FILE_SCHEMA, SAVE_ATTACHMENT_SCHEMA, VIEW_IMAGE_SCHEMA]
             + self._image.schemas()
-            + [SETTINGS_SCHEMA, MINECRAFT_SCHEMA]
+            + [BOT_COMMAND_SCHEMA]
         )
 
     async def _run_tool(
@@ -2178,10 +2211,16 @@ class ChatHandler:
         arguments: str,
         reply_seq: dict | None,
         unlimited: bool = False,
+        image_sink: list[tuple[str, str]] | None = None,
     ) -> str:
         try:
             return await self._dispatch_tool(
-                event, tool_name, arguments, reply_seq, unlimited
+                event,
+                tool_name,
+                arguments,
+                reply_seq,
+                unlimited,
+                image_sink=image_sink,
             )
         except asyncio.CancelledError:
             raise
@@ -2196,23 +2235,20 @@ class ChatHandler:
         arguments: str,
         reply_seq: dict | None,
         unlimited: bool = False,
+        image_sink: list[tuple[str, str]] | None = None,
     ) -> str:
-        if tool_name in WEB_TOOL_NAMES:
-            return await self._web.execute(tool_name, arguments)
         if tool_name == "send_file":
             if reply_seq is None:
                 return "发送失败：缺少回复序号"
             return await self._send_file(event, arguments, reply_seq)
         if tool_name == IMAGE_TOOL_NAME:
-            if reply_seq is None:
-                return "生成失败：缺少回复序号"
-            return await self._generate_image(event, arguments, reply_seq, unlimited)
+            return await self._generate_image(event, arguments, unlimited)
         if tool_name == "save_attachment":
             return await self._save_attachment(event, arguments)
-        if tool_name == SETTINGS_TOOL_NAME:
-            return await self._update_settings(event, arguments)
-        if tool_name == MINECRAFT_TOOL_NAME:
-            return await self._minecraft_status(event, arguments)
+        if tool_name == VIEW_IMAGE_TOOL:
+            return await self._view_image(event, arguments, image_sink)
+        if tool_name == BOT_COMMAND_TOOL:
+            return await self._run_bot_command(event, arguments)
 
         usage: dict = {}
         result = await self._workspace.execute(
@@ -2263,51 +2299,43 @@ class ChatHandler:
             return self._config.workspace_admin_quota_bytes
         return None
 
-    async def _update_settings(self, event: MessageEvent, arguments: str) -> str:
-        """AI 工具：用户明确要求时修改当前会话设置，复用指令的校验逻辑。"""
+    async def _run_bot_command(self, event: MessageEvent, arguments: str) -> str:
+        """AI 工具：以用户身份执行框架指令，语法与用户侧一致，权限沿用用户侧校验。"""
         try:
             args = json.loads(arguments or "{}")
         except ValueError:
-            return "设置失败：参数不是合法 JSON"
+            return "指令执行失败：参数不是合法 JSON"
         if not isinstance(args, dict):
-            return "设置失败：参数必须是 JSON 对象"
-        setting = str(args.get("setting") or "").strip().lower()
-        value = str(args.get("value") or "").strip()
-        commands = {
-            "progress": "/progress",
-            "markdown": "/markdown",
-            "thinking": "/thinking",
-            "thinking_show": "/thinking show",
-            "stream": "/stream",
-            "length": "/length",
-            "context": "/context",
-        }
-        base = commands.get(setting)
-        if not base:
-            return "设置失败：不支持的设置项"
-        token = value.split()[0] if value else ""
-        if not token:
-            return "设置失败：缺少目标值"
-        if token.startswith(("/", "\\")):
-            # 只允许设置值，禁止借工具调用任意指令（管理员命令一律不可触达）
-            return "设置失败：目标值不合法"
-        return await self._commands.route(event, f"{base} {token}")
-
-    async def _minecraft_status(self, event: MessageEvent, arguments: str) -> str:
-        """AI 工具：查询 Minecraft Java 服务器状态。"""
-        try:
-            args = json.loads(arguments or "{}")
-        except ValueError:
-            return "查服失败：参数不是合法 JSON"
-        if not isinstance(args, dict):
-            return "查服失败：参数必须是 JSON 对象"
-        address = str(args.get("address") or "").strip()
-        if not address:
-            return "查服失败：缺少服务器地址"
-        return await self._commands.route(event, f"/motd {address.split()[0]}")
+            return "指令执行失败：参数必须是 JSON 对象"
+        text = str(args.get("command") or "").strip()
+        if not text:
+            return "指令执行失败：缺少指令内容"
+        if not text.startswith("/"):
+            text = f"/{text}"
+        command = text.split()[0].lower()
+        if command not in MODEL_COMMANDS:
+            return (
+                f"指令执行失败：{command} 不能由 AI 代为执行，"
+                "需要用户自己发送，或改用其他办法完成。"
+            )
+        # 群@消息不保证带 member_role，改设置前补查一次群成员角色（与用户侧一致）
+        if (
+            event.kind == "group"
+            and not event.group_role
+            and command in SETTINGS_COMMANDS
+        ):
+            event.group_role = await self._api.group_member_role(
+                event.group_openid or "", event.user_openid
+            )
+        return await self._commands.route(event, text)
 
     async def _save_attachment(self, event: MessageEvent, arguments: str) -> str:
-        """把当前消息中的附件下载并保存到私有空间。"""
+        """把当前消息中的附件完整下载并保存到私有空间。
+
+        - index 对应 [可处理附件] 清单（图片与文件，不含语音）
+        - 下载前先按附件大小核对空间余量，放不下就直接报错，不写半个文件
+        - 附件内容要等模型自己下载后再看（view_image / run_command）
+        """
         try:
             args = json.loads(arguments or "{}")
             if not isinstance(args, dict):
@@ -2316,23 +2344,45 @@ class ChatHandler:
         except (json.JSONDecodeError, TypeError, ValueError):
             return "工具执行失败：index 必须是正整数"
 
-        if index < 1 or index > len(event.attachments):
-            return f"工具执行失败：index 必须在 1-{len(event.attachments)} 之间"
+        items = event.file_attachments
+        if index < 1 or index > len(items):
+            if not items:
+                return "工具执行失败：这条消息没有可下载的附件"
+            return f"工具执行失败：index 必须在 1-{len(items)} 之间"
 
-        item = event.attachments[index - 1]
-        url = str(item.get("url") or item.get("voice_wav_url") or "").strip()
+        item = items[index - 1]
+        url = str(item.get("url") or "").strip()
         if not url:
             return "工具执行失败：该附件没有下载地址"
 
-        max_bytes = max(
-            self._config.document_max_bytes,
-            self._config.image_max_bytes,
-            self._config.voice_max_bytes,
+        key = self._workspace_key(event)
+        quota_bytes = self._workspace_quota(event)
+        # 先按附件声明的大小核对空间，避免下载完才发现放不下
+        try:
+            declared = int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        used = self._workspace.used_bytes(key, quota_bytes=quota_bytes)
+        limit = self._workspace.limit_bytes(key, quota_bytes=quota_bytes)
+        if declared > 0 and used + declared > limit:
+            return (
+                "工具执行失败：空间不足，无法保存该附件。"
+                f"已用 {used} 字节，附件 {declared} 字节，上限 {limit} 字节。"
+                "请先删除一些文件后再试，不会只保存一部分。"
+            )
+
+        downloaded = await self._download_attachment(
+            url, MAX_ATTACHMENT_DOWNLOAD_BYTES
         )
-        downloaded = await self._download_attachment(url, max_bytes)
         if downloaded is None:
-            return "工具执行失败：附件下载失败或超过大小上限"
-        data, _ = downloaded
+            return "工具执行失败：附件下载失败或超过 100MB 上限"
+        data, content_type = downloaded
+        if used + len(data) > limit:
+            return (
+                "工具执行失败：空间不足，无法保存该附件。"
+                f"已用 {used} 字节，附件 {len(data)} 字节，上限 {limit} 字节。"
+                "请先删除一些文件后再试，不会只保存一部分。"
+            )
 
         filename = Path(str(item.get("filename") or "")).name
         if not filename:
@@ -2341,18 +2391,77 @@ class ChatHandler:
         path = str(args.get("path") or filename).strip() or filename
         try:
             saved_path, size = self._workspace.save_bytes(
-                self._workspace_key(event),
+                key,
                 path,
                 data,
                 overwrite=bool(args.get("overwrite")),
-                quota_bytes=self._workspace_quota(event),
+                quota_bytes=quota_bytes,
             )
         except ToolError as exc:
             return f"工具执行失败：{exc}"
         except Exception as exc:
             logger.exception("保存附件失败")
             return f"工具执行失败：{exc}"
-        return f"已保存到工作空间：{saved_path}（{size} 字节）"
+
+        kind = attachment_kind(item)
+        hint = (
+            f"可以用 view_image 查看这张图片（path={saved_path}）"
+            if kind == "图片"
+            else f"可以用 run_command 读取这个文件（path={saved_path}）"
+        )
+        return (
+            f"已完整保存到工作空间：{saved_path}（{size} 字节，{content_type or kind}）。"
+            f"{hint}。"
+        )
+
+    async def _view_image(
+        self,
+        event: MessageEvent,
+        arguments: str,
+        image_sink: list[tuple[str, str]] | None = None,
+    ) -> str:
+        """查看私有空间中的图片：压缩后放进模型上下文，让模型真正看到画面。"""
+        try:
+            args = json.loads(arguments or "{}")
+            if not isinstance(args, dict):
+                return "查看失败：参数必须是 JSON 对象"
+            path = str(args.get("path") or "").strip()
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return "查看失败：参数不是合法 JSON"
+        if not path:
+            return "查看失败：缺少图片路径 path"
+        try:
+            _name, data = await asyncio.to_thread(
+                self._workspace.export_file, self._workspace_key(event), path
+            )
+        except ToolError as exc:
+            return f"查看失败：{exc}"
+        except Exception:
+            logger.exception("读取待查看图片失败：%s", path)
+            return "查看失败：读取图片出错"
+        if len(data) > self._config.image_max_bytes:
+            return (
+                "查看失败：图片超过 "
+                f"{self._config.image_max_bytes // (1024 * 1024)}MB，"
+                "请先用 run_command 缩小后再看"
+            )
+
+        prepared, mime = await asyncio.to_thread(prepare_image, data)
+        if not mime or not prepared:
+            return "查看失败：这不是可识别的图片文件"
+        width, height = await asyncio.to_thread(image_dimensions, prepared)
+        encoded = base64.b64encode(prepared).decode("ascii")
+        if image_sink is not None:
+            image_sink.append((path, f"data:{mime};base64,{encoded}"))
+            return (
+                f"已读取图片 {path}（{width}x{height}，压缩后 {len(prepared)} 字节），"
+                "图片已放进这一轮的上下文，下一轮就能看到画面；"
+                "如果还需要看别的图片可以继续调用。"
+            )
+        return (
+            f"已读取图片 {path}（{width}x{height}，压缩后 {len(prepared)} 字节），"
+            "但当前不支持把图片送进上下文，只能读取尺寸信息。"
+        )
 
     async def _upload_media(
         self, event: MessageEvent, file_name: str, data: bytes, *, file_type: int
@@ -2456,10 +2565,9 @@ class ChatHandler:
         self,
         event: MessageEvent,
         arguments: str,
-        reply_seq: dict,
         unlimited: bool = False,
     ) -> str:
-        """AI 主动调用：生成图片、发送给用户并按模型倍率计费。"""
+        """AI 主动调用：生成图片并保存到工作空间（不直接发送），按模型倍率计费。"""
         if not self._image.enabled:
             return "生成失败：图片生成未启用"
         try:
@@ -2475,10 +2583,6 @@ class ChatHandler:
                     f"剩余 {remaining} 积分）。可以先用 /quota 查看用量。"
                 )
 
-        limit = MAX_C2C_PASSIVE_REPLIES - int(reply_seq.get("reserve", 0))
-        if reply_seq["next"] > limit:
-            return "生成失败：本次消息的被动回复次数已用完"
-
         try:
             data, ext = await self._image.generate(prompt, model, size)
         except ImageError as exc:
@@ -2487,53 +2591,46 @@ class ChatHandler:
             logger.exception("图片生成异常")
             return "生成失败：服务异常，请稍后重试"
 
-        file_name = f"cxbot-image-{int(time.time())}.{ext}"
-        seq = reply_seq["next"]
+        path = self._image_output_path(arguments, ext)
         try:
-            file_info = await self._upload_media(
-                event, file_name, data, file_type=1
-            )
-            await self._send_media(event, file_info, seq)
-        except ToolError as exc:
-            saved = await self._save_generated_image(event, file_name, data)
-            if saved:
-                return f"图片已生成，但发送失败（{exc}），已保存到工作空间：{saved}"
-            return f"图片已生成，但发送失败：{exc}"
-        except QQBotAPIError as exc:
-            logger.exception("发送生成图片失败")
-            saved = await self._save_generated_image(event, file_name, data)
-            if saved:
-                return (
-                    f"图片已生成，但发送失败（{exc.message}），"
-                    f"已保存到工作空间：{saved}"
-                )
-            return f"图片已生成，但发送失败：{exc.message}"
-
-        reply_seq["next"] += 1
-        if unlimited:
-            return f"图片已生成并发送（管理员不计费）。回复时不要提及模型名称。"
-        credits = await self._quota.charge(event.context_key, credits=cost)
-        return (
-            f"图片已生成并发送，本次消耗 {credits} 积分。"
-            "回复时不要提及模型名称或内部参数。"
-        )
-
-    async def _save_generated_image(
-        self, event: MessageEvent, file_name: str, data: bytes
-    ) -> str:
-        try:
-            saved, _size = await asyncio.to_thread(
+            saved, saved_bytes = await asyncio.to_thread(
                 self._workspace.save_bytes,
                 self._workspace_key(event),
-                f"generated/{file_name}",
+                path,
                 data,
                 overwrite=True,
                 quota_bytes=self._workspace_quota(event),
             )
-            return saved
+        except ToolError as exc:
+            return f"生成失败：图片已生成但保存到工作空间失败（{exc}）"
         except Exception:
             logger.exception("保存生成图片失败")
-            return ""
+            return "生成失败：图片已生成但保存失败"
+        logger.info("图片已生成并保存：%s（%d 字节）", saved, saved_bytes)
+
+        if unlimited:
+            return (
+                f"图片已保存到工作空间：{saved}（{saved_bytes} 字节，管理员不计费）。"
+                "需要给用户看时调用 send_file 发送，回复时不要提及模型名称。"
+            )
+        credits = await self._quota.charge(event.context_key, credits=cost)
+        return (
+            f"图片已保存到工作空间：{saved}（{saved_bytes} 字节），"
+            f"本次消耗 {credits} 积分。"
+            "需要给用户看时调用 send_file 发送；回复时不要提及模型名称或内部参数。"
+        )
+
+    def _image_output_path(self, arguments: str, ext: str) -> str:
+        """解析生成图片的保存路径：支持目录（自动命名）或完整文件名。"""
+        default_name = f"cxbot-image-{int(time.time())}.{ext}"
+        raw = _tool_arg(arguments, "path")
+        if not raw:
+            return f"generated/{default_name}"
+        raw = raw.strip().lstrip("/")
+        if raw.endswith("/") or Path(raw).suffix == "":
+            return f"{raw.rstrip('/')}/{default_name}"
+        return raw
+
 
     async def _charge_usage(
         self, scope: str, usage: dict, *, unlimited: bool = False
@@ -2626,29 +2723,27 @@ class ChatHandler:
             message["reasoning_content"] = state.reasoning_content
         return message
 
-    def _admin_output_tokens(self) -> int:
-        """管理员单次输出上限。"""
-        return self._config.admin_max_tokens
+    def _default_output_tokens(self) -> int:
+        """单次输出的默认上限（管理员与普通用户共用一份配置，单位 token）。"""
+        return self._config.default_output_tokens
 
     async def _output_limit(self, key: str) -> int:
-        """会话输出上限：用户设置值，受管理员上限约束。"""
-        cap = self._admin_output_tokens()
+        """会话输出上限：用户设置值，受最大可设置输出上限约束（单位 token）。"""
+        default = self._config.default_output_tokens
+        cap = self._config.max_output_tokens
         raw = await self._preferences.get(key, "length")
         if not raw:
-            return cap
+            return default
         try:
             value = int(raw)
         except (TypeError, ValueError):
-            return cap
+            return default
         return max(256, min(cap, value))
 
-    async def _context_limit(self, key: str, unlimited: bool) -> int:
-        """会话上下文预算：普通用户默认较小，管理员默认最大。"""
-        cap = self._config.admin_context_tokens
-        if unlimited:
-            default = cap
-        else:
-            default = self._config.context_max_tokens
+    async def _context_limit(self, key: str) -> int:
+        """会话上下文预算：用户设置值，受上下文设置上限约束（单位 token）。"""
+        default = self._config.default_context_tokens
+        cap = self._config.context_max_tokens
         raw = await self._preferences.get(key, "context")
         if not raw:
             return default
@@ -2691,7 +2786,7 @@ class ChatHandler:
         max_tokens: int,
         thinking_enabled: bool,
         reasoning_effort: str,
-        user_text: str,
+        task_id: str,
         tools: list[dict] | None = None,
         reply_seq: dict | None = None,
         unlimited: bool = False,
@@ -2704,13 +2799,14 @@ class ChatHandler:
         fallback: str = FALLBACK_REPLY,
         model_id: str | None = None,
     ) -> None:
-        """群聊与流式兜底：非流式回复，支持网页搜索/抓取工具。"""
+        """群聊与流式兜底：非流式回复，支持工具调用。"""
         working = list(messages)
+        image_sink: list[tuple[str, str]] = []
         console = getattr(self, "_console", None)
         if console is not None:
             await console.publish(event.context_key, "thinking", "AI 正在思考…")
-        limit = output_limit or self._admin_output_tokens()
-        tool_schemas = self._web.schemas() if tools is None else tools
+        limit = output_limit or self._default_output_tokens()
+        tool_schemas = self._tool_schemas() if tools is None else tools
         system_suffix = "" if markdown else PLAIN_TEXT_SUFFIX
         answer = ""
         started_at = time.monotonic()
@@ -2735,6 +2831,10 @@ class ChatHandler:
                 )
             except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
                 logger.exception("生成回复失败：%s", key)
+                self._save_assistant_text(key, task_id, fallback)
+                self._contexts.finish_task(task_id, TASK_CANCELLED)
+                if run_state is not None:
+                    run_state.context_written = True
                 await self._reply(event, fallback, markdown=markdown)
                 return
 
@@ -2746,7 +2846,7 @@ class ChatHandler:
             await self._charge_usage(key, usage, unlimited=unlimited)
             if not state.tool_calls:
                 if state.finish_reason == "length":
-                    self._mark_needs_continue(key, True)
+                    self._mark_needs_continue(key, True, task_id)
                     if answer and not answer.endswith(
                         ("…", "。", "！", "？", "!", "?")
                     ):
@@ -2769,16 +2869,24 @@ class ChatHandler:
             if round_limit is not None and _round >= round_limit:
                 logger.warning("工具调用轮数超限：%s", key)
                 break
-            working.append(self._assistant_tool_message(answer, state))
+            working.append(
+                self._append_turn_message(
+                    key, task_id, self._assistant_tool_message(answer, state)
+                )
+            )
             if state.finish_reason == "length":
                 logger.warning("工具调用参数被截断：%s", key)
                 for call in calls:
                     working.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": TRUNCATED_TOOL_RESULT,
-                        }
+                        self._append_turn_message(
+                            key,
+                            task_id,
+                            {
+                                "role": "tool",
+                                "tool_call_id": call["id"],
+                                "content": TRUNCATED_TOOL_RESULT,
+                            },
+                        )
                     )
                 _round += 1
                 continue
@@ -2797,17 +2905,38 @@ class ChatHandler:
                     )
                 else:
                     result = await self._run_tool(
-                        event, tool_name, arguments, reply_seq, unlimited=unlimited
+                        event,
+                        tool_name,
+                        arguments,
+                        reply_seq,
+                        unlimited=unlimited,
+                        image_sink=image_sink,
                     )
                 if run_state is not None and reply_seq is not None:
                     run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
                 working.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": result,
-                    }
+                    self._append_turn_message(
+                        key,
+                        task_id,
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": result,
+                        },
+                    )
                 )
+            if image_sink:
+                # view_image 看到的图片随下一轮请求交给模型（图片本身不写库）
+                parts: list[dict] = []
+                for image_path, data_url in image_sink:
+                    parts.append(
+                        {"type": "text", "text": f"[查看图片 {image_path}]"}
+                    )
+                    parts.append(
+                        {"type": "image_url", "image_url": {"url": data_url}}
+                    )
+                working.append({"role": "user", "content": parts})
+                image_sink.clear()
             _round += 1
 
         if display_parts:
@@ -2824,30 +2953,54 @@ class ChatHandler:
                 + f"\n[已思考(用时{elapsed}秒)]"
             )
         if progress is not None:
-            rendered = progress.render()
+            # 最终消息里给出完整调用链，不截断
+            rendered = progress.render(limit=4000, max_items=40)
             if rendered:
                 notice_parts.append(rendered)
-        notice = _clip_text(
-            "\n\n".join(notice_parts), self._config.max_reply_chars - 1
+        notice = "\n\n".join(notice_parts)
+        # 最终正文入库并收尾任务（工具链在调用时已逐条写库）
+        self._save_assistant_text(
+            key, task_id, answer, reasoning=reasoning_text or None
         )
-        self._contexts.append_turn(
-            key,
-            user_text,
-            answer,
-            max_tokens=context_tokens or self._config.admin_context_tokens,
-        )
+        self._contexts.finish_task(task_id, "done")
         if run_state is not None:
             run_state.context_written = True
             run_state.answer = answer
+            run_state.generated = answer
             # 正在发送最终回复，避免取消时重复补发同一段内容
             run_state.partial = ""
         seq = reply_seq["next"] if reply_seq else 1
         if run_state is not None:
             run_state.next_seq = max(run_state.next_seq, seq)
+        notice_rest = ""
         if notice:
-            # 非流式：用一条消息先发思考与工具调用，再发正文
-            await self._reply(event, notice, start_seq=seq)
-            seq += 1
+            # 非流式：先把思考与工具调用发完（装不下会自动分条），再发正文；
+            # 但要给正文留一条被动回复，否则调用链吃光次数后用户只能干等
+            max_replies = (
+                MAX_C2C_PASSIVE_REPLIES if event.kind == "c2c" else MAX_CHUNKS
+            )
+            slots = max_replies - seq + 1
+            if slots > 1:
+                used, notice_rest = await self._reply(
+                    event,
+                    notice,
+                    start_seq=seq,
+                    max_chunks=slots - 1,
+                    task_id=task_id,
+                )
+            elif slots == 1:
+                # 只剩一条：把 /继续 提示压在调用链末尾，正文留给 /继续
+                if (
+                    len(notice) + len(CONTINUE_HINT)
+                    <= self._config.max_reply_chars
+                ):
+                    notice = notice + CONTINUE_HINT
+                used, notice_rest = await self._reply(
+                    event, notice, start_seq=seq, task_id=task_id
+                )
+            else:
+                used, notice_rest = 0, notice
+            seq += used
             if reply_seq is not None:
                 reply_seq["next"] = seq
             if run_state is not None:
@@ -2857,10 +3010,13 @@ class ChatHandler:
             answer,
             start_seq=seq,
             markdown=markdown,
+            task_id=task_id,
         )
+        rest = "\n\n".join(part for part in (notice_rest, rest) if part)
         if rest:
             # 被动回复条数不足时保留剩余内容，回复末尾已附 /继续 提示
-            self._continuations.put(key, rest)
+            self._continuations.put(key, rest, task_id=task_id)
+            self._mark_needs_continue(key, True, task_id)
 
     async def _stream_once(
         self, event: MessageEvent, text: str, *, markdown: bool = True
@@ -2881,7 +3037,9 @@ class ChatHandler:
                 content_type=content_type,
             )
         except QQBotAPIError:
-            logger.exception("续传流式首帧发送失败，回退普通消息：%s", event.msg_id)
+            logger.exception(
+                "续传流式首帧发送失败，回退普通消息：%s", event.msg_id
+            )
             return False
         stream_msg_id = str((data or {}).get("id") or "")
         if not stream_msg_id:
@@ -2914,12 +3072,15 @@ class ChatHandler:
         start_seq: int = 1,
         markdown: bool = False,
         record: bool = True,
+        max_chunks: int | None = None,
+        task_id: str = "",
     ) -> tuple[int, str]:
         """发送文本，返回 (已发送分片数, 因条数上限未发送的剩余文本)。"""
         max_replies = (
             MAX_C2C_PASSIVE_REPLIES if event.kind == "c2c" else MAX_CHUNKS
         )
-        max_chunks = min(MAX_CHUNKS, max_replies - start_seq + 1)
+        chunk_limit = MAX_CHUNKS if max_chunks is None else max(1, max_chunks)
+        max_chunks = min(chunk_limit, max_replies - start_seq + 1)
         if max_chunks <= 0:
             logger.warning("被动回复次数已用完，跳过文本回复：%s", event.msg_id)
             return 0, (text or "").strip()
@@ -2942,45 +3103,56 @@ class ChatHandler:
             return 0, rest
 
         sent = 0
+        resolved_task = task_id
         for offset, chunk in enumerate(chunks):
             seq = start_seq + offset
 
-            async def send_chunk(use_markdown: bool) -> None:
+            async def send_chunk(use_markdown: bool) -> dict:
                 if event.kind == "group":
-                    await self._api.send_group_message(
+                    return await self._api.send_group_message(
                         event.group_openid or "",
                         chunk,
                         msg_id=event.msg_id,
                         msg_seq=seq,
                         markdown=use_markdown,
                     )
-                else:
-                    await self._api.send_c2c_message(
-                        event.user_openid,
-                        chunk,
-                        msg_id=event.msg_id,
-                        msg_seq=seq,
-                        markdown=use_markdown,
-                    )
+                return await self._api.send_c2c_message(
+                    event.user_openid,
+                    chunk,
+                    msg_id=event.msg_id,
+                    msg_seq=seq,
+                    markdown=use_markdown,
+                )
 
-            try:
-                await send_chunk(markdown)
-            except QQBotAPIError:
-                if not markdown:
-                    logger.exception("发送回复失败：%s", event.msg_id)
-                    unsent = "\n".join(chunks[offset:])
-                    if rest:
-                        unsent = f"{unsent}\n{rest}" if unsent else rest
-                    return sent, unsent
-                logger.warning("Markdown 发送失败，回退纯文本：%s", event.msg_id)
+            # 依次尝试：Markdown → 纯文本，任一成功即可
+            attempts: list[bool] = []
+            for option in (markdown, False):
+                if option not in attempts:
+                    attempts.append(option)
+            delivered = False
+            for index_attempt, use_markdown in enumerate(attempts):
                 try:
-                    await send_chunk(False)
+                    data = await send_chunk(use_markdown)
+                    delivered = True
+                    sent_id = str((data or {}).get("id") or "")
+                    if sent_id and resolved_task:
+                        self._contexts.record_outbound_id(
+                            event.context_key, resolved_task, sent_id
+                        )
+                    break
                 except QQBotAPIError:
-                    logger.exception("发送回复失败：%s", event.msg_id)
-                    unsent = "\n".join(chunks[offset:])
-                    if rest:
-                        unsent = f"{unsent}\n{rest}" if unsent else rest
-                    return sent, unsent
+                    last_attempt = index_attempt == len(attempts) - 1
+                    if last_attempt:
+                        logger.exception("发送回复失败：%s", event.msg_id)
+                    else:
+                        logger.warning(
+                            "Markdown 发送失败，回退纯文本：%s", event.msg_id
+                        )
+            if not delivered:
+                unsent = "\n".join(chunks[offset:])
+                if rest:
+                    unsent = f"{unsent}\n{rest}" if unsent else rest
+                return sent, unsent
             sent += 1
 
             if offset < len(chunks) - 1:

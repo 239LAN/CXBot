@@ -15,7 +15,7 @@ import time
 import aiohttp
 
 from config import Config
-from services.web import WebError, _validate_url
+from services.netguard import WebError, _validate_url
 
 logger = logging.getLogger(__name__)
 

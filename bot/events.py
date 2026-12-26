@@ -6,6 +6,8 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+from services.context import is_forward_event, parse_forward_items, parse_quote_id
+
 logger = logging.getLogger(__name__)
 
 # 群聊 @ 消息会带 <@!xxx> 或 <@xxx> 前缀
@@ -72,6 +74,8 @@ class MessageEvent:
     group_role: str = ""  # 群内角色：owner / admin / member，非群聊为空
     attachments: list[dict] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
+    quote_msg_id: str = ""  # 用户引用的那条消息的 ID（拿不到为空）
+    forward_items: list[dict] = field(default_factory=list)  # 合并转发里的逐条消息
 
     @property
     def context_key(self) -> str:
@@ -97,6 +101,19 @@ class MessageEvent:
             for item in self.attachments
             if item.get("url") or item.get("voice_wav_url")
             if _is_voice_attachment(item)
+        ]
+
+    @property
+    def file_attachments(self) -> list[dict]:
+        """可下载的附件（图片与文件，不含语音）。
+
+        [可处理附件] 清单与 save_attachment 的 index 都以这份列表为准，
+        保证模型看到的序号和实际保存的附件一致。
+        """
+        return [
+            item
+            for item in self.attachments
+            if item.get("url") and not _is_voice_attachment(item)
         ]
 
 
@@ -150,6 +167,13 @@ def split_text(text: str, limit: int, max_chunks: int = 5) -> list[str]:
     return chunks
 
 
+def _forward_of(data: dict) -> list[dict]:
+    """合并转发消息：宽松识别后取出逐条内容，不是转发就返回空列表。"""
+    if not is_forward_event(data):
+        return []
+    return parse_forward_items(data)
+
+
 def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
     author = data.get("author") or {}
 
@@ -162,7 +186,8 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
             return None
         content = _clean_content(data.get("content", ""))
         attachments = _parse_attachments(data)
-        if not content and not attachments:
+        forward = _forward_of(data)
+        if not content and not attachments and not forward:
             return None
         return MessageEvent(
             kind="group",
@@ -173,6 +198,8 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
             group_role=str(author.get("member_role") or "").lower(),
             attachments=attachments,
             raw=data,
+            quote_msg_id=parse_quote_id(data),
+            forward_items=forward,
         )
 
     if event_type == "C2C_MESSAGE_CREATE":
@@ -183,7 +210,8 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
             return None
         content = _clean_content(data.get("content", ""))
         attachments = _parse_attachments(data)
-        if not content and not attachments:
+        forward = _forward_of(data)
+        if not content and not attachments and not forward:
             return None
         return MessageEvent(
             kind="c2c",
@@ -192,6 +220,8 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
             user_openid=user_openid,
             attachments=attachments,
             raw=data,
+            quote_msg_id=parse_quote_id(data),
+            forward_items=forward,
         )
 
     return None

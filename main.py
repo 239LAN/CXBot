@@ -21,12 +21,12 @@ from services.context import ContextStore
 from services.continuation import ContinuationStore
 from services.deepseek import DeepSeekClient
 from services.imagegen import ImageClient
+from services.imaging import PASSTHROUGH_LIMIT, PILLOW_AVAILABLE
 from services.preferences import PreferenceStore
 from services.quota import QuotaManager
 from services.reset_codes import ResetCodeStore
 from services.sandbox import CommandSandbox
 from services.updater import Updater
-from services.web import WebTools
 from services.workspace import WorkspaceTools
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,6 @@ async def run(config: Config) -> None:
         tokens = AccessTokenManager(config, session)
         api = QQBotAPI(config, tokens, session)
         llm = DeepSeekClient(config, session)
-        contexts = ContextStore(config.context_dir, config.max_turns)
         workspace = WorkspaceTools(
             config.workspace_dir,
             config.workspace_quota_bytes,
@@ -51,6 +50,13 @@ async def run(config: Config) -> None:
                 max_parallel=config.sandbox_max_parallel,
             ),
             cleanup_days=config.workspace_cleanup_days,
+        )
+        # 上下文存 SQLite（data/cxbot.db）；超长工具结果的溢出文件放在
+        # 对应工作空间的 .cxbot-context/ 里，模型用 run_command 就能读到全文
+        contexts = ContextStore(
+            config.context_dir,
+            db_path=config.context_db,
+            blob_root=lambda key: workspace.root_for(key.split(":", 1)[-1]),
         )
         quota = QuotaManager(
             config.quota_file,
@@ -70,19 +76,22 @@ async def run(config: Config) -> None:
         reset_codes = ResetCodeStore(config.reset_code_file)
         admins = AdminStore(config.admin_file)
         blocks = BlockStore(config.block_file)
-        web = WebTools(
-            session,
-            search_count=config.web_search_count,
-            fetch_timeout=config.web_fetch_timeout,
-            fetch_max_chars=config.web_fetch_max_chars,
-            fetch_max_bytes=config.web_fetch_max_bytes,
-            render_mode=config.web_render_mode,
-        )
         asr = ASRClient(config, session)
         image = ImageClient(config, session)
 
+        async def context_limit(key: str) -> int:
+            """控制台按该会话的实际 /context 设置裁剪展示内容。"""
+            raw = await preferences.get(key, "context")
+            if not raw:
+                return config.default_context_tokens
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return config.default_context_tokens
+            return max(1024, min(config.context_max_tokens, value))
+
         console = None
-        continuations = ContinuationStore()
+        continuations = ContinuationStore(contexts)
         if config.console_enabled:
             console = ManualConsole(
                 api,
@@ -95,6 +104,8 @@ async def run(config: Config) -> None:
                 max_upload_mb=config.console_upload_mb,
                 cookie_secure=config.console_cookie_secure,
                 continuations=continuations,
+                contexts=contexts,
+                context_limit=context_limit,
             )
             try:
                 await console.start()
@@ -114,7 +125,6 @@ async def run(config: Config) -> None:
             preferences,
             reset_codes,
             admins,
-            web,
             image,
             asr,
             blocks,
@@ -134,6 +144,12 @@ async def run(config: Config) -> None:
         update_task = asyncio.create_task(updater.loop())
 
         logger.info("CXBot v%s 启动，AppID=%s", __version__, config.app_id)
+        if not PILLOW_AVAILABLE:
+            logger.warning(
+                "未安装 Pillow，用户发来的图片无法压缩，超过 %d KB 的图片会被跳过；"
+                "请执行 pip install Pillow",
+                PASSTHROUGH_LIMIT // 1024,
+            )
         try:
             await gateway.run()
         finally:

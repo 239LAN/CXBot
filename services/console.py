@@ -77,9 +77,14 @@ class ManualConsole:
         max_upload_mb: int = 20,
         cookie_secure: bool = False,
         continuations: ContinuationStore | None = None,
+        contexts=None,
+        context_limit=None,
     ) -> None:
         self._api = api
         self._path = Path(path)
+        # 会话消息以服务端上下文为准（ContextStore），这里只做展示裁剪
+        self._contexts = contexts
+        self._context_limit = context_limit
         self._history = max(20, history)
         self._max_chars = max(100, max_chars)
         self._max_upload_bytes = max(1, max_upload_mb) * 1024 * 1024
@@ -536,14 +541,108 @@ class ManualConsole:
         return items
 
     async def messages(self, key: str) -> list[dict]:
+        """会话消息以服务端上下文为准；没有服务端上下文时退回本地记录。"""
         async with self._lock:
             entry = self._sessions.get(key)
-            if entry is None:
-                return []
-            if entry.get("unread"):
+            if entry is not None and entry.get("unread"):
                 entry["unread"] = 0
                 self._save()
-            return list(entry.get("messages") or [])
+            local = list(entry.get("messages") or []) if entry else []
+        stored = await self._context_messages(key)
+        if stored is not None:
+            # 人工回复不进模型上下文，这里额外带上上下文之后新发出的人工消息
+            last_ts = max((item.get("ts") or 0 for item in stored), default=0)
+            manual = [
+                item
+                for item in local
+                if item.get("sender") == "operator"
+                and float(item.get("ts") or 0) > float(last_ts)
+            ]
+            return stored + manual
+        return local
+
+    async def _context_messages(self, key: str) -> list[dict] | None:
+        """读取服务端上下文并按该会话的 /context 设置裁剪后展示。"""
+        if self._contexts is None:
+            return None
+        limit = None
+        if self._context_limit is not None:
+            try:
+                limit = await self._context_limit(key)
+            except Exception:
+                logger.debug("读取上下文设置失败：%s", key, exc_info=True)
+        try:
+            messages = self._contexts.load(key, max_tokens=limit)
+        except Exception:
+            logger.debug("读取服务端上下文失败：%s", key, exc_info=True)
+            return None
+        if not messages:
+            return None
+        return self._render_context_messages(messages)
+
+    @staticmethod
+    def _render_context_messages(messages: list[dict]) -> list[dict]:
+        """把服务端上下文渲染成网页消息格式（含完整工具调用链）。"""
+        rendered: list[dict] = []
+        for item in messages:
+            role = str(item.get("role") or "")
+            ts = float(item.get("ts") or 0)
+            task = str(item.get("task_id") or "")
+            content = item.get("content")
+            if isinstance(content, list):
+                content = "".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict)
+                )
+            text = str(content or "")
+            if role == "user":
+                rendered.append(
+                    {
+                        "dir": "in",
+                        "sender": "user",
+                        "text": text or "（空消息）",
+                        "ts": ts,
+                        "user": "",
+                        "task": task,
+                    }
+                )
+                continue
+            if role == "assistant":
+                parts: list[str] = []
+                if text:
+                    parts.append(text)
+                for call in item.get("tool_calls") or []:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function") or {}
+                    parts.append(
+                        f"[工具调用 {function.get('name') or '未知'}] "
+                        f"{str(function.get('arguments') or '')[:500]}"
+                    )
+                rendered.append(
+                    {
+                        "dir": "out",
+                        "sender": "ai",
+                        "text": "\n".join(parts) or "（空回复）",
+                        "ts": ts,
+                        "user": "bot",
+                        "task": task,
+                    }
+                )
+                continue
+            if role == "tool":
+                rendered.append(
+                    {
+                        "dir": "out",
+                        "sender": "ai",
+                        "text": f"[工具结果 {item.get('tool_call_id') or ''}]\n{text[:2000]}",
+                        "ts": ts,
+                        "user": "bot",
+                        "task": task,
+                    }
+                )
+        return rendered
 
     async def set_held(self, key: str, held: bool) -> None:
         async with self._lock:

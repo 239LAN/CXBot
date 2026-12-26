@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -47,6 +50,18 @@ def _get_int(name: str, default: int) -> int:
         raise RuntimeError(f"环境变量 {name} 必须是整数，当前值：{raw}") from exc
 
 
+def _as_int(raw: str, default: int) -> int:
+    """把字符串转整数，空值或非法值返回默认值（不抛异常）。"""
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        logger.warning("配置值不是整数，已用默认值 %d：%s", default, text)
+        return default
+
+
 def _get_float(name: str, default: float) -> float:
     raw = _get(name)
     if not raw:
@@ -62,6 +77,14 @@ def _get_bool(name: str, default: bool) -> bool:
     if not raw:
         return default
     return raw in {"1", "true", "yes", "on", "enabled"}
+
+
+def _get_legacy(name: str, replacement: str) -> str:
+    """读取已废弃的旧环境变量名，命中时打一条告警，引导改用新名字。"""
+    raw = _get(name)
+    if raw:
+        logger.warning("环境变量 %s 已废弃，请改用 %s", name, replacement)
+    return raw
 
 
 def _get_list(name: str, default: str) -> list[str]:
@@ -234,13 +257,14 @@ class Config:
     deepseek_thinking_enabled: bool
     deepseek_reasoning_effort: str
     llm_profiles: list[LLMProfile]
-    admin_context_tokens: int
-    admin_max_tokens: int
 
     system_prompt: str
     context_dir: Path
-    max_turns: int
+    context_db: Path
+    default_context_tokens: int
     context_max_tokens: int
+    default_output_tokens: int
+    max_output_tokens: int
 
     workspace_dir: Path
     workspace_quota_bytes: int
@@ -270,13 +294,9 @@ class Config:
     admin_file: Path
     block_file: Path
 
-    web_search_count: int
-    web_fetch_timeout: float
-    web_fetch_max_chars: int
-    web_fetch_max_bytes: int
-    web_render_mode: str
     image_max_count: int
     image_max_bytes: int
+    image_total_bytes: int
     document_max_count: int
     document_max_bytes: int
     document_max_chars: int
@@ -339,13 +359,31 @@ class Config:
             raise RuntimeError("缺少 DEEPSEEK_API_KEY，请在 .env 中填写")
 
         context_dir = Path(_get("CONTEXT_DIR") or DATA_DIR / "contexts")
+        # 上下文存 SQLite：CONTEXT_DB 可改路径，默认 data/cxbot.db
+        context_db = Path(_get("CONTEXT_DB") or DATA_DIR / "cxbot.db")
         workspace_dir = Path(_get("WORKSPACE_DIR") or DATA_DIR / "workspaces")
-        admin_context_tokens = max(
-            1024, _get_int("ADMIN_CONTEXT_TOKENS", 1048576)
+
+        # 输入与输出配置一律以 token 为单位，管理员与普通用户共用同一份配置：
+        # 默认值 + 可设置上限。
+        context_cap_raw = _get("CONTEXT_MAX_TOKENS") or _get_legacy(
+            "ADMIN_CONTEXT_TOKENS", "CONTEXT_MAX_TOKENS"
         )
-        context_max_tokens = min(
-            admin_context_tokens,
-            max(1024, _get_int("CONTEXT_MAX_TOKENS", 32000)),
+        default_context_raw = _get("CONTEXT_DEFAULT_TOKENS")
+        output_cap_raw = _get("OUTPUT_MAX_TOKENS") or _get_legacy(
+            "ADMIN_MAX_TOKENS", "OUTPUT_MAX_TOKENS"
+        )
+        default_output_raw = _get("OUTPUT_DEFAULT_TOKENS") or _get_legacy(
+            "DEEPSEEK_MAX_TOKENS", "OUTPUT_DEFAULT_TOKENS"
+        )
+        _get_legacy("CONTEXT_MAX_TURNS", "服务端完整上下文（无需配置）")
+
+        context_max_tokens = max(1024, _as_int(context_cap_raw, 1048576))
+        default_context_tokens = min(
+            context_max_tokens, max(1024, _as_int(default_context_raw, 32000))
+        )
+        max_output_tokens = max(512, _as_int(output_cap_raw, 32768))
+        default_output_tokens = min(
+            max_output_tokens, max(256, _as_int(default_output_raw, 1024))
         )
 
         deepseek_base_url = _get(
@@ -376,19 +414,20 @@ class Config:
             deepseek_base_url=deepseek_base_url,
             deepseek_model=deepseek_model,
             deepseek_temperature=_get_float("DEEPSEEK_TEMPERATURE", 0.8),
-            deepseek_max_tokens=_get_int("DEEPSEEK_MAX_TOKENS", 1024),
+            deepseek_max_tokens=default_output_tokens,
             deepseek_tool_max_tokens=max(
                 512, _get_int("DEEPSEEK_TOOL_MAX_TOKENS", 4096)
             ),
             deepseek_thinking_enabled=_get_bool("DEEPSEEK_THINKING", True),
             deepseek_reasoning_effort=_get("DEEPSEEK_REASONING_EFFORT", "low").lower(),
             llm_profiles=llm_profiles,
-            admin_context_tokens=admin_context_tokens,
-            admin_max_tokens=max(512, _get_int("ADMIN_MAX_TOKENS", 393216)),
             system_prompt=_get("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,
             context_dir=context_dir,
-            max_turns=max(1, _get_int("CONTEXT_MAX_TURNS", 10)),
+            context_db=context_db,
+            default_context_tokens=default_context_tokens,
             context_max_tokens=context_max_tokens,
+            default_output_tokens=default_output_tokens,
+            max_output_tokens=max_output_tokens,
             workspace_dir=workspace_dir,
             workspace_quota_bytes=max(1, _get_int("WORKSPACE_QUOTA_MB", 50)) * 1024 * 1024,
             workspace_admin_quota_bytes=max(
@@ -436,15 +475,16 @@ class Config:
             ),
             admin_file=Path(_get("ADMIN_FILE") or DATA_DIR / "admins.json"),
             block_file=Path(_get("BLOCK_FILE") or DATA_DIR / "blocked.json"),
-            web_search_count=max(1, min(10, _get_int("WEB_SEARCH_COUNT", 5))),
-            web_fetch_timeout=max(5.0, _get_float("WEB_FETCH_TIMEOUT", 20.0)),
-            web_fetch_max_chars=max(500, _get_int("WEB_FETCH_MAX_CHARS", 6000)),
-            web_fetch_max_bytes=max(
-                64 * 1024, _get_int("WEB_FETCH_MAX_MB", 2) * 1024 * 1024
-            ),
-            web_render_mode=_get("WEB_RENDER_MODE", "auto").lower(),
             image_max_count=max(1, _get_int("IMAGE_MAX_COUNT", 4)),
-            image_max_bytes=max(256 * 1024, _get_int("IMAGE_MAX_MB", 5) * 1024 * 1024),
+            # 下载上限只管原始文件大小，真正发给模型前会重新压缩，所以可以放宽
+            image_max_bytes=max(
+                256 * 1024, _get_int("IMAGE_MAX_MB", 20) * 1024 * 1024
+            ),
+            # 一条消息内所有图片压缩后的总预算，base64 后 ≈ ×4/3
+            image_total_bytes=max(
+                512 * 1024,
+                _get_int("IMAGE_MAX_TOTAL_MB", 2) * 1024 * 1024,
+            ),
             document_max_count=max(1, _get_int("DOCUMENT_MAX_COUNT", 3)),
             document_max_bytes=max(
                 1024, _get_int("DOCUMENT_MAX_MB", 10) * 1024 * 1024
