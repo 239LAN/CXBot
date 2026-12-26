@@ -115,7 +115,17 @@ PY
 
 echo "==> 安装到 $PREFIX"
 mkdir -p "$PREFIX"
+if [[ -f "$PREFIX/config.py" ]]; then
+    # 已有的 config.py 里可能有用户自己加的模型表，先挪开，装完再合并回去
+    mv "$PREFIX/config.py" "$TMP_DIR/config.py.old"
+fi
 cp -a "$TMP_DIR/source/." "$PREFIX/"
+if [[ -f "$TMP_DIR/config.py.old" ]]; then
+    echo "==> 合并 config.py（保留本地的模型表与默认值）"
+    "$PYTHON" "$PREFIX/scripts/merge_config.py" "$TMP_DIR/config.py.old" "$PREFIX/config.py" \
+        || echo "config.py 合并失败，沿用安装包版本；旧文件已另存为 $PREFIX/config.py.old" >&2
+    cp "$TMP_DIR/config.py.old" "$PREFIX/config.py.old"
+fi
 
 CREATED_ENV=0
 if [[ ! -f "$PREFIX/.env" ]]; then

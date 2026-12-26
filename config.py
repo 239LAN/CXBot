@@ -178,52 +178,17 @@ def _get_model_catalog(name: str, default: str) -> list[tuple[str, float, str]]:
 # 聊天模型候选（二维列表）：id、显示名、base_url（空=沿用 LLM_BASE_URL）、
 # 密钥（环境变量名，或直接写 sk- 开头的值）、模型名（LLM_MODEL=沿用环境变量）、
 # 价格倍率、是否向该模型发送 thinking / reasoning_effort 参数。
-# 真实密钥只放在 .env（生产机），不要写进这里。
+# 真实密钥只放在 .env，不要写进这里。要加别的模型，在本列表里追加一行即可，
+# 安装升级会保留本文件里已有的模型表。
 LLM_PROFILE_ROWS: list[list[object]] = [
     [
-        "cxai",
-        "[CXAI]DeepSeek-V4.1Flash",
+        "deepseek-flash",
+        "DeepSeek-Flash",
         "",
         "LLM_API_KEY",
-        "LLM_MODEL",
+        "deepseek-flash",
         1.0,
         True,
-    ],
-    [
-        "official",
-        "[官方]DeepSeek-V4.1-Flash(20x)",
-        "https://api.deepseek.com",
-        "OFFICIAL_API_KEY",
-        "deepseek-flash",
-        20.0,
-        True,
-    ],
-    [
-        "kdy-ds",
-        "[KDY稳定]DeepSeek-V4.1-Flash(6x)",
-        "https://ai.kdysite.cloud/v1",
-        "KDY_API_KEY",
-        "deepseek-v4.1-flash",
-        6.0,
-        True,
-    ],
-    [
-        "kdy-glm",
-        "[KDY稳定]GLM-5.4(20x)",
-        "https://ai.kdysite.cloud/v1",
-        "KDY_API_KEY",
-        "glm-5.4",
-        20.0,
-        False,
-    ],
-    [
-        "kdy-kimi",
-        "[KDY稳定]Kimi-K3.1-Pro(25x)",
-        "https://ai.kdysite.cloud/v1",
-        "KDY_API_KEY",
-        "kimi-k3.1-pro",
-        25.0,
-        False,
     ],
 ]
 
@@ -294,8 +259,8 @@ def _load_llm_profiles(
     if not profiles:
         profiles.append(
             LLMProfile(
-                id="cxai",
-                label="[CXAI]默认模型",
+                id="default",
+                label="默认模型",
                 base_url=default_base,
                 api_key=default_key,
                 model=default_model,
