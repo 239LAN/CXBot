@@ -22,11 +22,15 @@ def _top_assignments(src: str) -> dict[str, ast.stmt]:
     return found
 
 
+_SENTINEL = object()
+
+
 def _literal(node: ast.stmt) -> object:
+    """常量节点的字面值；不是字面量（如表达式、函数调用）时返回哨兵。"""
     try:
         return ast.literal_eval(node.value)
     except Exception:
-        return object()
+        return _SENTINEL
 
 
 def merge(old_src: str, new_src: str) -> tuple[str, list[str]]:
@@ -58,7 +62,10 @@ def merge(old_src: str, new_src: str) -> tuple[str, list[str]]:
         if old_node is None:
             continue
         old_val, new_val = _literal(old_node), _literal(new_node)
-        if old_val is new_val or old_val == new_val:
+        if old_val is _SENTINEL or new_val is _SENTINEL:
+            # 不是字面量的不动，避免把 BASE_DIR = Path(...) 这类表达式误当作用户改动
+            continue
+        if old_val == new_val:
             continue
         edits.append(
             (

@@ -122,9 +122,6 @@ GROUP_EVENT_MAX_CHARS = 500
 GROUP_EVENT_DEDUP_TTL = 3600  # 群事件去重窗口（秒）
 GROUP_INPUT_MUTE_SECONDS = 60.0  # 被拉进群后一分钟内不响应用户输入
 GROUP_INPUT_PREFIXES = ("_", "。")  # 群消息全部接收模式下视为输入的触发前缀
-# 模型在欢迎语里用 {at} 占位，落到 QQ 文本前替换成 @新成员 的标记
-WELCOME_AT_PLACEHOLDER = "{at}"
-_AT_PLACEHOLDER_RE = re.compile(r"@?\s*\{\s*at\s*\}", re.IGNORECASE)
 PLAIN_TEXT_SUFFIX = (
     "当前会话已关闭 Markdown 渲染，回复内容尽量不使用 Markdown 格式，"
     "不要使用 # 标题、** 加粗、列表符号或表格，直接用纯文本自然表达。"
@@ -134,24 +131,6 @@ TRUNCATED_TOOL_RESULT = (
     "本次工具调用参数因输出达到长度上限被截断，未执行。"
     "请缩短内容，分批执行命令或拆分本次调用。"
 )
-
-
-def _fill_welcome_mention(text: str, member_openid: str) -> str:
-    """把欢迎语里的 {at} 占位符替换成 QQ 群消息能解析的 @新成员 标记。
-
-    QQ 群聊（v2）用 `<@openid>`，带 `!` 的 `<@!openid>` 是频道写法，群里不会被解析。
-    """
-    if not text:
-        return text
-    if not member_openid:
-        return _clean_welcome_markup(_AT_PLACEHOLDER_RE.sub("", text).strip())
-    filled = _AT_PLACEHOLDER_RE.sub(f"<@{member_openid}>", text)
-    return _clean_welcome_markup(filled)
-
-
-def _clean_welcome_markup(text: str) -> str:
-    """兜底清掉没被替换掉的占位符，避免把花括号原样发到群里。"""
-    return _AT_PLACEHOLDER_RE.sub("", text or "").strip()
 
 
 def _strip_leading_blank(text: str) -> str:
@@ -1045,9 +1024,6 @@ class ChatHandler:
             self._group_events_seen[dedup_key] = now
 
         context_key = f"group:{group_openid}"
-        member_openid = str(
-            data.get("member_openid") or data.get("op_member_openid") or ""
-        ).strip()
 
         if event_type == "GROUP_ADD_ROBOT":
             self._group_joined_at[group_openid] = time.monotonic()
@@ -1069,9 +1045,7 @@ class ChatHandler:
             instruction = (
                 "群里刚刚有新成员加入。请写一句 20-60 字的热情欢迎语，"
                 "可以自然地结合最近的群聊内容，但不要猜测或提及新成员的身份信息。"
-                f"如需 @ 新成员，只写占位符 {WELCOME_AT_PLACEHOLDER}（最多一次，"
-                "通常放在句首），不要自己写 @ 或尖括号标记。"
-                "不要提及模型、系统提示或内部实现。"
+                "不要写 @ 或尖括号标记，不要提及模型、系统提示或内部实现。"
             )
             if background:
                 instruction += (
@@ -1103,8 +1077,6 @@ class ChatHandler:
             logger.warning("群事件内容为空：%s %s", event_type, group_openid)
             return
         text = _strip_leading_blank(text[:GROUP_EVENT_MAX_CHARS])
-        if event_type == "GROUP_MEMBER_ADD":
-            text = _strip_leading_blank(_fill_welcome_mention(text, member_openid))
         if not text:
             logger.warning("群事件内容为空：%s %s", event_type, group_openid)
             return

@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.7-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.8-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -59,7 +59,6 @@
 - 群聊中用户未 @机器人 时，回复不以换行开头
 - 被拉进群时 AI 自动发送自我介绍，新成员入群时发送欢迎语
 - 欢迎语可用 `/welcome off` 关闭，可用 `/welcome prompt` 写入群背景信息
-- 模型用 `{at}` 表示 @新成员，发送时替换为 QQ 可解析的 @ 标记
 - Minecraft 服务器状态探测支持 SRV 记录，显示延迟、版本、在线人数与 MOTD
 
 ### 额度与计费
@@ -163,7 +162,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.7-install.sh
+sudo bash cxbot-1.2.8-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/.env` 填写配置，再执行：
