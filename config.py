@@ -443,11 +443,11 @@ class Config:
 
         context_max_tokens = max(1024, _as_int(context_cap_raw, 1048576))
         default_context_tokens = min(
-            context_max_tokens, max(1024, _as_int(default_context_raw, 32000))
+            context_max_tokens, max(1024, _as_int(default_context_raw, 393216))
         )
-        max_output_tokens = max(512, _as_int(output_cap_raw, 32768))
+        max_output_tokens = max(512, _as_int(output_cap_raw, 393216))
         default_output_tokens = min(
-            max_output_tokens, max(256, _as_int(default_output_raw, 1024))
+            max_output_tokens, max(256, _as_int(default_output_raw, 65536))
         )
 
         llm_base_url = _llm_value(

@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.2-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.3-blue.svg)](#)
 
 一个运行在 QQ 上的智能助手：接入 QQ Bot API v2，通过 OpenAI 兼容接口调用对话模型（默认 DeepSeek 官方接口）生成回复，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -193,9 +193,9 @@ Python 3.10+。图片处理依赖 Pillow（大图与非常规格式会转成 JPE
 | `QUOTA_GLOBAL_DAILY/WEEKLY/MONTHLY` | 全站额度，默认 500000 / 3000000 / 10000000 |
 | `ADMIN_FILE` | 管理员名单文件，默认 `data/admins.json` |
 | `BLOCK_FILE` | 黑名单文件，默认 `data/blocked.json` |
-| `OUTPUT_DEFAULT_TOKENS` | 默认单次输出上限（token），默认 1024，会话里可用 `/length` 调整 |
-| `OUTPUT_MAX_TOKENS` | 单次输出最大可设置上限（token），默认 32768，也是 `/length` 的上限 |
-| `CONTEXT_DEFAULT_TOKENS` | 默认上下文预算（token），默认 32000，会话里可用 `/context` 调整 |
+| `OUTPUT_DEFAULT_TOKENS` | 默认单次输出上限（token），默认 65536，会话里可用 `/length` 调整 |
+| `OUTPUT_MAX_TOKENS` | 单次输出最大可设置上限（token），默认 393216，也是 `/length` 的上限 |
+| `CONTEXT_DEFAULT_TOKENS` | 默认上下文预算（token），默认 393216，会话里可用 `/context` 调整 |
 | `CONTEXT_MAX_TOKENS` | 上下文最大可设置上限（token），默认 1048576，也是 `/context` 的上限 |
 | `CONTEXT_DB` | 上下文数据库路径，默认 `data/cxbot.db`（SQLite） |
 | `CONTEXT_DIR` | 旧版上下文 JSON 目录，默认 `data/contexts`，仅用于启动时迁移 |
