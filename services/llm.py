@@ -108,7 +108,11 @@ class LLMClient:
         reasoning_effort: str | None = None,
         system_suffix: str = "",
     ) -> dict:
-        system_content = f"{self._config.system_prompt}\n{CONTEXT_BOUNDARY_NOTE}"
+        model_label = profile.label or profile.model
+        system_content = (
+            f"{self._config.system_prompt}\n{CONTEXT_BOUNDARY_NOTE}"
+            f"\n你当前使用的模型是 {model_label}。"
+        )
         if system_suffix:
             system_content = f"{system_content}\n{system_suffix}"
         messages = [{"role": "system", "content": system_content}]
