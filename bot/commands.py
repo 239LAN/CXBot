@@ -217,7 +217,7 @@ class CommandRouter:
         model_id = await self._preferences.get(scope, "model")
         profiles = list(getattr(self._config, "llm_profiles", []) or [])
         selected = next((item for item in profiles if item.id == model_id), None)
-        model_label = selected.label if selected else "自动选择"
+        model_label = selected.label if selected else "Auto"
 
         if event.kind == "c2c":
             stream = await self._preferences.get(scope, "stream")
@@ -438,27 +438,36 @@ class CommandRouter:
         current = await self._preferences.get(scope, "model")
         raw = args[0].strip().lower() if args else ""
 
+        known = {profile.id for profile in profiles}
+        auto_current = not current or current not in known
         if not raw or raw in ("list", "列表"):
             lines = ["可用模型："]
+            auto_mark = "  ← 当前" if auto_current else ""
+            lines.append(f"0. Auto{auto_mark}")
             for index, profile in enumerate(profiles, 1):
                 mark = "  ← 当前" if profile.id == current else ""
                 lines.append(f"{index}. {profile.label}{mark}")
             lines.append("")
-            lines.append("自动模式会优先用所选模型，失败后按价格从低到高依次尝试。")
-            lines.append("发送 /model <序号> 切换，/model default 恢复自动选择。")
+            lines.append(
+                "Auto 模式按倍率从低到高依次尝试，直到成功；"
+                "选定某个模型后只重试该模型，失败不再自动切换。"
+            )
+            lines.append(
+                "发送 /model <序号> 切换，/model 0 或 /model default 恢复 Auto。"
+            )
             return "\n".join(lines)
 
-        if raw in ("default", "auto", "默认", "自动"):
+        if raw in ("0", "default", "auto", "默认", "自动"):
             if not self._can_change_settings(event):
                 return GROUP_SETTINGS_DENIED
             await self._preferences.set(scope, "model", None)
-            return "已恢复自动选择模型（按价格从低到高依次尝试）。"
+            return "已切换到 Auto（自动），按倍率从低到高依次尝试直到成功。"
 
         if not raw.isdigit():
-            return "用法：/model <序号>；发送 /model 查看列表。"
+            return "用法：/model <序号>，0 为 Auto；发送 /model 查看列表。"
         index = int(raw)
         if index < 1 or index > len(profiles):
-            return f"序号超出范围，可选 1-{len(profiles)}。"
+            return f"序号超出范围，可选 0-{len(profiles)}。"
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
         profile = profiles[index - 1]

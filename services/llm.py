@@ -75,14 +75,26 @@ class LLMClient:
         ]
 
     def _attempt_order(self, preferred: str | None) -> list[LLMProfile]:
-        """首选模型排在最前，其余按价格倍率从低到高依次兜底。"""
+        """模型尝试顺序。
+
+        preferred 为空（Auto）：全部候选按倍率从低到高依次尝试；
+        preferred 命中某个候选：只尝试这一个，不自动切换；
+        preferred 已不存在：按 Auto 处理。
+        """
         profiles = self._profiles()
+        ordered = sorted(profiles, key=lambda item: item.rate)
+        if not preferred:
+            return ordered
         selected = next((item for item in profiles if item.id == preferred), None)
-        others = sorted(
-            (item for item in profiles if item is not selected),
-            key=lambda item: item.rate,
-        )
-        return ([selected] if selected else []) + others
+        if selected is None:
+            return ordered
+        return [selected]
+
+    def _is_pinned(self, preferred: str | None) -> bool:
+        """是否锁定了某个具体模型。"""
+        if not preferred:
+            return False
+        return any(item.id == preferred for item in self._profiles())
 
     def _build_payload(
         self,
@@ -174,10 +186,12 @@ class LLMClient:
     ) -> tuple[str, dict]:
         """非流式对话；首选模型失败时按价格从低到高依次尝试其他模型。"""
         errors: list[str] = []
+        pinned = self._is_pinned(preferred_model)
         order = self._attempt_order(preferred_model)
         for index, profile in enumerate(order):
             if state is not None:
                 state.model_rate = profile.rate
+            retries = 2 if pinned else (_MAX_RETRIES if index == 0 else 0)
             try:
                 return await self._chat_once(
                     profile,
@@ -188,7 +202,7 @@ class LLMClient:
                     thinking_enabled=thinking_enabled,
                     reasoning_effort=reasoning_effort,
                     system_suffix=system_suffix,
-                    retries=_MAX_RETRIES if index == 0 else 0,
+                    retries=retries,
                 )
             except LLMError as exc:
                 errors.append(f"{profile.label}: {exc}")
@@ -197,6 +211,8 @@ class LLMClient:
                         "模型 %s 调用失败，切换到下一个：%s", profile.label, exc
                     )
                     continue
+        if pinned:
+            raise LLMError(f"所选模型 {order[0].label} 调用失败：{errors[-1]}")
         raise LLMError("所有模型均调用失败：" + "；".join(errors[-4:]))
 
     async def _chat_once(
@@ -309,6 +325,7 @@ class LLMClient:
     ) -> AsyncIterator[str]:
         """流式对话；首选模型失败且尚未下发正文时，依次尝试其他模型。"""
         errors: list[str] = []
+        pinned = self._is_pinned(preferred_model)
         order = self._attempt_order(preferred_model)
         for index, profile in enumerate(order):
             if state is not None:
@@ -318,6 +335,7 @@ class LLMClient:
                 state.usage = {}
                 state.model_rate = profile.rate
             yielded = False
+            retries = 2 if pinned else (_MAX_RETRIES if index == 0 else 0)
             try:
                 async with contextlib.aclosing(
                     self._stream_once(
@@ -330,7 +348,7 @@ class LLMClient:
                         reasoning_effort=reasoning_effort,
                         system_suffix=system_suffix,
                         on_reasoning=on_reasoning,
-                        retries=_MAX_RETRIES if index == 0 else 0,
+                        retries=retries,
                     )
                 ) as stream:
                     async for chunk in stream:
@@ -346,6 +364,8 @@ class LLMClient:
                         "模型 %s 流式调用失败，切换到下一个：%s", profile.label, exc
                     )
                     continue
+        if pinned:
+            raise LLMError(f"所选模型 {order[0].label} 调用失败：{errors[-1]}")
         raise LLMError("所有模型均调用失败：" + "；".join(errors[-4:]))
 
     async def _stream_once(

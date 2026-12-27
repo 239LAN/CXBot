@@ -184,7 +184,7 @@ async def _cleanup_loop(workspace: WorkspaceTools, admins: AdminStore) -> None:
 
 def main() -> None:
     try:
-        config = Config.from_env()
+        config = Config.load()
     except RuntimeError as exc:
         print(f"配置错误：{exc}")
         raise SystemExit(1)

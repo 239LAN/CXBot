@@ -18,7 +18,7 @@ INCLUDE_FILES = (
     "main.py",
     "config.py",
     "requirements.txt",
-    ".env.example",
+    "config.example.yml",
     "README.md",
     "LICENSE",
 )

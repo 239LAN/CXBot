@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.11-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.12-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -148,14 +148,14 @@
 
 相关配置：
 
-| 配置 | 说明 |
+| 配置项 | 说明 |
 | --- | --- |
-| `CONSOLE_ENABLED` | 是否启动网页控制台，默认 `on` |
-| `CONSOLE_HOST` / `CONSOLE_PORT` | 监听地址与端口，默认 `0.0.0.0:8080` |
-| `CONSOLE_SESSION_HOURS` | 登录有效期，单位小时，默认 12 |
-| `CONSOLE_FILE` | 消息与接管状态文件，默认 `data/console.json` |
-| `CONSOLE_HISTORY` | 每个会话保留的消息条数，默认 200 |
-| `CONSOLE_UPLOAD_MB` | 控制台发送图片或文件的大小上限，单位 MB，默认 20 |
+| `console.enabled` | 是否启动网页控制台，默认 true |
+| `console.host` / `console.port` | 监听地址与端口，默认 0.0.0.0 与 8080 |
+| `console.session_hours` | 登录有效期，单位小时，默认 12 |
+| `console.file` | 消息与接管状态文件，默认 data/console.json |
+| `console.history` | 每个会话保留的消息条数，默认 200 |
+| `console.upload_mb` | 控制台发送图片或文件的大小上限，单位 MB，默认 20 |
 
 ## 部署
 
@@ -164,10 +164,10 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.11-install.sh
+sudo bash cxbot-1.2.12-install.sh
 ```
 
-安装后编辑 `/opt/cxbot/.env` 填写配置，再执行：
+安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：
 
 ```bash
 sudo systemctl restart cxbot
@@ -180,67 +180,50 @@ sudo journalctl -u cxbot -f
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
-# 编辑 .env，至少填写 QQ_APP_ID、QQ_CLIENT_SECRET、LLM_API_KEY
+cp config.example.yml config.yml
+# 编辑 config.yml 填写 bot.app_id 等配置；密钥用环境变量提供：
+export QQ_CLIENT_SECRET=...
+export LLM_API_KEY=...
 python main.py
 ```
 
-Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPEG。第三方语音识别默认关闭，设置 `ASR_ENABLED=on` 后使用 Fun-ASR 异步接口，直接提交 QQ 语音附件的公网地址，无需本地转码。
+Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPEG。第三方语音识别默认关闭，打开 `voice.asr_enabled` 后使用 Fun-ASR 异步接口，直接提交 QQ 语音附件的公网地址，无需本地转码。
 
 ## 配置
 
-配置集中在 `.env`，完整说明见 [.env.example](.env.example)。模型变量 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_THINKING`、`LLM_REASONING_EFFORT`、`LLM_TEMPERATURE`、`LLM_TOOL_MAX_TOKENS` 的旧名 `DEEPSEEK_*` 仍兼容，但启动时会打废弃告警。常用项：
+配置统一放在 `config.yml`，语法与默认值见 [config.example.yml](config.example.yml)。文件首行 `version` 是配置结构版本，程序升级时会由迁移器自动把旧版本配置升级到当前版本并备份。旧版的 `.env` 与 `config.py` 已弃用，首次启动会自动迁移成 `config.yml`。
 
-| 变量 | 说明 |
+密钥不写进配置文件，配置里只填环境变量名，变量值放在系统环境文件 `/etc/cxbot/env`，权限 600，systemd 通过 `EnvironmentFile` 读入：
+
+- `bot.client_secret_env`：QQ 机器人密钥，默认 `QQ_CLIENT_SECRET`
+- `llm.api_key_env`：对话模型密钥，默认 `LLM_API_KEY`；模型条目里各自可指定 `api_key_env`
+- `web.api_key_env`：联网搜索与抓取密钥，默认 `WEB_SEARCH_API_KEY`
+- `voice.api_key_env`：语音识别密钥，默认 `ASR_API_KEY`
+- `image_gen.api_key_env`：图片生成密钥，默认 `IMAGE_GEN_API_KEY`
+
+常用配置项：
+
+| 配置项 | 说明 |
 | --- | --- |
-| `QQ_APP_ID` / `QQ_CLIENT_SECRET` | QQ 机器人凭据 |
-| `QQ_INTENTS` | 事件订阅位，默认 `50331648`，含群@消息与单聊消息和群成员事件；入群与新人欢迎需要群成员事件权限 |
-| `GROUP_WELCOME_ENABLED` | 新人入群欢迎语默认开关，默认 `on`；群内可用 `/welcome off` 单独关闭 |
-| `GROUP_WELCOME_PROMPT` | 欢迎语默认提示词，用于写入群背景信息，最多 500 字；群内可用 `/welcome prompt` 覆盖 |
-| `LLM_API_KEY` | 对话模型 API 密钥，OpenAI 兼容接口 |
-| `LLM_BASE_URL` | 模型接口地址，默认 `https://api.deepseek.com` |
-| `LLM_PROFILE_ROWS` | 可切换模型列表，在 config.py 里维护，默认只有 DeepSeek-Flash 一个模型，倍率 1 |
-| `LLM_MODEL` | 模型名，默认 `deepseek-flash` |
-| `LLM_THINKING` | 默认是否开启思考模式 |
-| `LLM_REASONING_EFFORT` | 默认思考强度，默认 `low` |
-| `LLM_TEMPERATURE` | 采样温度，默认 0.8，思考模式下不生效 |
-| `LLM_TOOL_MAX_TOKENS` | 工具调用时的输出上限，默认 4096 |
-| `WEB_SEARCH_ENABLED` / `WEB_FETCH_ENABLED` | 联网搜索 / 网页抓取开关，默认关闭 |
-| `WEB_SEARCH_API_KEY` | 联网搜索与抓取密钥，DeepSeek 官方 API 密钥；留空时两个工具不下发 |
-| `WEB_SEARCH_BASE_URL` | 联网工具接口地址，默认 `https://api.deepseek.com` |
-| `WEB_SEARCH_COUNT` | 搜索默认返回条数，1-20，默认 5 |
-| `WEB_SEARCH_CREDITS` / `WEB_FETCH_CREDITS` | 每次成功搜索 / 抓取消耗的积分，默认 300 / 200，管理员免费 |
-| `WEB_SEARCH_MAX_CHARS` / `WEB_FETCH_MAX_CHARS` | 返回给模型的字数上限，默认 4000 / 6000 |
-| `WEB_TOOL_TIMEOUT` | 联网工具单次请求超时秒数，默认 20 |
-| `ASR_ENABLED` | 是否启用第三方 Fun-ASR，默认关闭；开启后需配置 `ASR_API_KEY` |
-| `ASR_BASE_URL` / `ASR_API_KEY` / `ASR_MODEL` | Fun-ASR 录音文件转写接口，`ASR_API_KEY` 留空时只使用 QQ 自带识别文本 |
-| `USE_QQ_ASR_REFER` | 是否优先使用 QQ 语音参考文本，默认开启 |
-| `VOICE_MAX_COUNT` / `VOICE_MAX_MB` | 每条消息最多处理的语音数量与单条大小上限 |
-| `ATTACHMENT_MAX_COUNT` | 附件数量上限，图片与文件合计，不含语音，默认 4；单条消息与已暂存附件合计超限即整条拒收并清空已暂存附件 |
-| `WORKSPACE_QUOTA_MB` | 每个会话的文件空间上限，私聊按用户、群聊按群，默认 50 |
-| `WORKSPACE_ADMIN_QUOTA_MB` | 管理员文件空间上限，默认 1024，即 1GB |
-| `SANDBOX_MODE` | `bwrap` 默认不可用时直接报错，`auto` 可退化为无隔离，`plain` 纯执行 |
-| `SANDBOX_NETWORK` | 沙箱命令是否允许联网，默认开启；开启时安装脚本会拦截回环、内网、链路本地与云元数据地址，只放行公网 |
-| `SANDBOX_CPU_PERCENT` | 单任务 CPU 上限，百分比，默认 10，即 0.1 核 |
-| `SANDBOX_MEMORY_MB` | 单任务内存上限，默认 256 |
-| `SANDBOX_TOTAL_CPU_PERCENT` | 全局 CPU 上限，默认 50，即 0.5 核 |
-| `SANDBOX_TOTAL_MEMORY_MB` | 全局内存上限，默认 512 |
-| `SANDBOX_MAX_PARALLEL` | 并发上限，默认 0 表示自动推导，运行中按并发数均分资源 |
-| `WORKSPACE_CLEANUP_DAYS` | 未访问文件自动清理天数，默认 30 |
-| `QUOTA_CREDITS_PER_SECOND` | 沙箱每秒积分，默认 100 |
-| `QUOTA_CREDITS_PER_MB_NET` | 沙箱每 MB 流量积分，双向计费，默认 1 |
-| `QUOTA_USER_DAILY/WEEKLY/MONTHLY` | 用户与群额度，默认 100 / 400 / 1000 |
-| `QUOTA_GLOBAL_DAILY/WEEKLY/MONTHLY` | 全站额度，默认 625 / 3750 / 12500 |
-| `ADMIN_FILE` | 管理员名单文件，默认 `data/admins.json` |
-| `BLOCK_FILE` | 黑名单文件，默认 `data/blocked.json` |
-| `OUTPUT_DEFAULT_TOKENS` | 默认单次输出上限，单位 token，默认 65536，会话里可用 `/length` 调整 |
-| `OUTPUT_MAX_TOKENS` | 单次输出最大可设置上限，默认 393216，也是 `/length` 的上限 |
-| `CONTEXT_DEFAULT_TOKENS` | 默认上下文预算，单位 token，默认 393216，会话里可用 `/context` 调整 |
-| `CONTEXT_MAX_TOKENS` | 上下文最大可设置上限，默认 1048576，也是 `/context` 的上限 |
-| `CONTEXT_DB` | 上下文数据库路径，SQLite，默认 `data/cxbot.db` |
-| `CONTEXT_DIR` | 旧版上下文 JSON 目录，默认 `data/contexts`，仅用于启动时迁移 |
-| `AUTO_UPDATE_ENABLED` | 是否开启自动更新，默认 `off` |
-| `AUTO_UPDATE_SCHEDULE` | 检查间隔，默认 `1h`；也可写 5 段 cron，如 `0 */6 * * *` |
+| `bot.app_id` | QQ 机器人 AppID |
+| `llm.base_url` | 模型接口地址，默认 `https://api.deepseek.com` |
+| `llm.model` | 默认模型名 |
+| `llm.profiles` | 可切换模型列表，每项含 id、label、base_url、api_key_env、model、rate、thinking |
+| `output.default_tokens` / `output.max_tokens` | 单次输出默认上限 65536，最大可设置 393216 |
+| `context.default_tokens` / `context.max_tokens` | 上下文默认预算 393216，最大可设置 1048576 |
+| `context.dir` / `context.db` | 旧版上下文迁移目录与 SQLite 数据库路径 |
+| `quota.user_daily` / `quota.user_weekly` / `quota.user_monthly` | 用户与群额度，默认 100 / 400 / 1000 |
+| `quota.global_daily` / `quota.global_weekly` / `quota.global_monthly` | 全站额度，默认 625 / 3750 / 12500 |
+| `quota.tokens_per_credit` | 每多少 token 计 1 积分，再乘模型倍率，默认 1000 |
+| `quota.credits_per_mb` / `quota.credits_per_second` / `quota.credits_per_mb_network` | 文件、沙箱时长与流量计费，默认 10 / 100 / 1 |
+| `sandbox.mode` / `sandbox.network` / `sandbox.cpu_percent` / `sandbox.memory_mb` | 沙箱模式、联网与资源限制 |
+| `workspace.quota_mb` / `workspace.admin_quota_mb` | 每会话文件空间 50MB，管理员 1024MB |
+| `attachment.max_count` | 附件数量上限，默认 4 |
+| `web.search_enabled` / `web.fetch_enabled` | 联网搜索与网页抓取开关，默认 false |
+| `web.search_credits` / `web.fetch_credits` | 每次成功搜索 / 抓取消耗积分，默认 300 / 200 |
+| `image_gen.enabled` / `image_gen.credits` / `image_gen.models` | 图片生成开关、基准积分与模型列表 |
+| `console.enabled` / `console.host` / `console.port` | 网页控制台设置 |
+| `auto_update.enabled` / `auto_update.schedule` | 自动更新开关与检查间隔 |
 
 计费规则：每 1000 个 token 计 1 积分，再乘模型倍率；1/10 MB 文件计 1 积分；各维度向上取整。
 

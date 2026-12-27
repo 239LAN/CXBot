@@ -157,6 +157,13 @@ def _clean_welcome_markup(text: str) -> str:
     return _AT_PLACEHOLDER_RE.sub("", text or "").strip()
 
 
+def _brief_llm_error(exc: Exception) -> str:
+    """把模型调用错误压成一行给用户看的提示，顺带遮掉可能出现的密钥串。"""
+    text = str(exc or "").strip().replace("\n", " ")
+    text = re.sub(r"sk-[A-Za-z0-9_\-]+", "sk-***", text)
+    return text[:300]
+
+
 def _strip_leading_blank(text: str) -> str:
     """群欢迎语不以换行（或其它前导空白）开头。"""
     return (text or "").lstrip("\r\n\t \u3000")
@@ -1614,6 +1621,7 @@ class ChatHandler:
         index = 0
         last_flush = 0.0
         llm_failed = False
+        llm_error_text = ""
         rounds_exhausted = False
         output_cut = False
         push_lock = asyncio.Lock()
@@ -2039,7 +2047,12 @@ class ChatHandler:
                             skipped_parts.append(delta[len(chunk):])
                         await flush()
                         persist_assistant()
-            except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
+            except LLMError as exc:
+                llm_failed = True
+                llm_error_text = f"模型调用失败：{_brief_llm_error(exc)}"
+                logger.exception("流式生成失败：%s", event.user_openid)
+                break
+            except (aiohttp.ClientError, asyncio.TimeoutError):
                 llm_failed = True
                 logger.exception("流式生成失败：%s", event.user_openid)
                 break
@@ -2196,9 +2209,10 @@ class ChatHandler:
                 len(full_answer),
                 len(body),
             )
-            full_answer = fallback
+            notify = llm_error_text or fallback
+            full_answer = notify
             llm_failed = True
-            append_body(fallback, STREAM_SAFE_CHARS)
+            append_body(notify, STREAM_SAFE_CHARS)
 
         # 正文超过流式安全上限时，剩余部分只能通过 /继续 获取，先补提示。
         # 是否真正需要续传，最终仍以实际送达长度重算。
@@ -2214,7 +2228,7 @@ class ChatHandler:
             append_body(closing, STREAM_SAFE_CHARS)
 
         if not body:
-            append_body(FALLBACK_REPLY, STREAM_SAFE_CHARS)
+            append_body(llm_error_text or FALLBACK_REPLY, STREAM_SAFE_CHARS)
             llm_failed = True
 
         async def send_tail() -> int:
@@ -3005,7 +3019,16 @@ class ChatHandler:
                     system_suffix=system_suffix,
                     preferred_model=model_id,
                 )
-            except (LLMError, aiohttp.ClientError, asyncio.TimeoutError):
+            except LLMError as exc:
+                logger.exception("生成回复失败：%s", key)
+                notify = f"模型调用失败：{_brief_llm_error(exc)}"
+                self._save_assistant_text(key, task_id, notify)
+                self._contexts.finish_task(task_id, TASK_CANCELLED)
+                if run_state is not None:
+                    run_state.context_written = True
+                await self._reply(event, notify, markdown=markdown)
+                return
+            except (aiohttp.ClientError, asyncio.TimeoutError):
                 logger.exception("生成回复失败：%s", key)
                 self._save_assistant_text(key, task_id, fallback)
                 self._contexts.finish_task(task_id, TASK_CANCELLED)

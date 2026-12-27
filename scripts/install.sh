@@ -32,7 +32,7 @@ usage() {
   --no-start     安装完成后不启动服务
   -h, --help     显示帮助
 
-升级时保留已有的 .env 和 data/ 目录；.env 会按 .env.example 重排、补齐注释和新增项，原文件备份为 .env.bak。
+升级会保留已有的 config.yml、data/ 与 /etc/cxbot/env；旧版的 .env + config.py 会在首次启动时自动迁移。
 EOF
 }
 
@@ -115,84 +115,35 @@ PY
 
 echo "==> 安装到 $PREFIX"
 mkdir -p "$PREFIX"
-if [[ -f "$PREFIX/config.py" ]]; then
-    # 已有的 config.py 里可能有用户自己加的模型表，先挪开，装完再合并回去
-    mv "$PREFIX/config.py" "$TMP_DIR/config.py.old"
-fi
 cp -a "$TMP_DIR/source/." "$PREFIX/"
-if [[ -f "$TMP_DIR/config.py.old" ]]; then
-    echo "==> 合并 config.py（保留本地的模型表与默认值）"
-    "$PYTHON" "$PREFIX/scripts/merge_config.py" "$TMP_DIR/config.py.old" "$PREFIX/config.py" \
-        || echo "config.py 合并失败，沿用安装包版本；旧文件已另存为 $PREFIX/config.py.old" >&2
-    cp "$TMP_DIR/config.py.old" "$PREFIX/config.py.old"
+
+CREATED_CONFIG=0
+if [[ ! -f "$PREFIX/config.yml" ]]; then
+    if [[ -f "$PREFIX/.env" || -f "$PREFIX/config.py" ]]; then
+        echo "==> 检测到旧版配置，自动迁移到 config.yml"
+        PYTHONPATH="$PREFIX" "$PYTHON" -m services.config_migrate "$PREFIX" \
+            || echo "配置迁移失败，请查看日志后手动处理" >&2
+    fi
+fi
+if [[ ! -f "$PREFIX/config.yml" ]]; then
+    cp "$PREFIX/config.example.yml" "$PREFIX/config.yml"
+    chmod 600 "$PREFIX/config.yml"
+    CREATED_CONFIG=1
 fi
 
-CREATED_ENV=0
-if [[ ! -f "$PREFIX/.env" ]]; then
-    cp "$PREFIX/.env.example" "$PREFIX/.env"
-    CREATED_ENV=1
-else
-    echo "==> 整理 .env（按 .env.example 排序并补齐注释）"
-    "$PYTHON" - "$PREFIX/.env" "$PREFIX/.env.example" "$PREFIX/.env.bak" <<'PY'
-import re
-import shutil
-import sys
-from pathlib import Path
-
-env_path = Path(sys.argv[1])
-example_path = Path(sys.argv[2])
-backup_path = Path(sys.argv[3])
-env_text = env_path.read_text(encoding="utf-8")
-example_text = example_path.read_text(encoding="utf-8")
-
-values = {}
-for line in env_text.splitlines():
-    stripped = line.strip()
-    if stripped and not stripped.startswith("#") and "=" in stripped:
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value
-
-key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
-commented_re = re.compile(r"^#\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
-
-output = []
-known = set()
-added = 0
-for line in example_text.splitlines():
-    stripped = line.strip()
-    if not stripped.startswith("#"):
-        match = key_re.match(stripped)
-        if match:
-            key = match.group(1)
-            known.add(key)
-            if key in values:
-                output.append(f"{key}={values[key]}")
-            else:
-                output.append(line.rstrip())
-                added += 1
-            continue
-    match = commented_re.match(stripped)
-    if match:
-        key = match.group(1)
-        known.add(key)
-        if key in values:
-            output.append(f"{key}={values[key]}")
-            continue
-    output.append(line)
-
-unknown = [key for key in values if key not in known]
-if unknown:
-    output.extend(["", "# ---- 自定义配置 ----"])
-    for key in unknown:
-        output.append(f"{key}={values[key]}")
-
-shutil.copy2(env_path, backup_path)
-env_path.write_text("\n".join(output) + "\n", encoding="utf-8")
-print(
-    f"==> .env 已重排：保留 {len(values)} 个已有值，"
-    f"补入 {added} 个默认项，保留 {len(unknown)} 个自定义项；备份：{backup_path}"
-)
-PY
+ENV_FILE="/etc/cxbot/env"
+if [[ ! -f "$ENV_FILE" ]]; then
+    install -d -m 755 /etc/cxbot
+    cat > "$ENV_FILE" <<'ENV_TEMPLATE'
+# CXBot 密钥环境变量（权限 600，由 systemd EnvironmentFile 读取）
+# 格式：变量名=值；与 config.yml 里的 *_env 字段对应
+# QQ_CLIENT_SECRET=
+# LLM_API_KEY=
+# WEB_SEARCH_API_KEY=
+# ASR_API_KEY=
+# IMAGE_GEN_API_KEY=
+ENV_TEMPLATE
+    chmod 600 "$ENV_FILE"
 fi
 
 echo "==> 创建虚拟环境"
@@ -214,10 +165,7 @@ if ! id -u "$RUN_USER" >/dev/null 2>&1; then
 fi
 RUN_GROUP="$(id -gn "$RUN_USER")"
 chown -R "$RUN_USER":"$RUN_GROUP" "$PREFIX"
-chmod 600 "$PREFIX/.env"
-if [[ -f "$PREFIX/.env.bak" ]]; then
-    chmod 600 "$PREFIX/.env.bak"
-fi
+chmod 600 "$PREFIX/config.yml" 2>/dev/null || true
 
 echo "==> 写入 systemd 服务"
 cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
@@ -233,6 +181,7 @@ User=${RUN_USER}
 Group=${RUN_GROUP}
 WorkingDirectory=${PREFIX}
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/cxbot/env
 ExecStart=${PREFIX}/.venv/bin/python ${PREFIX}/main.py
 Restart=always
 RestartSec=3
@@ -392,10 +341,9 @@ systemctl enable --now cxbot-sandbox-net.service >/dev/null 2>&1 || \
     echo "警告：沙箱出网过滤未启用（可手动执行 $SANDBOX_NET_HELPER apply）"
 
 NEEDS_CONFIG=0
-if [[ "$CREATED_ENV" -eq 1 ]]; then
+if [[ "$CREATED_CONFIG" -eq 1 ]]; then
     NEEDS_CONFIG=1
-fi
-if grep -Eq '^[[:space:]]*(QQ_APP_ID|LLM_API_KEY)[[:space:]]*=[[:space:]]*$' "$PREFIX/.env"; then
+elif ! (cd "$PREFIX" && PYTHONPATH="$PREFIX" "$PREFIX/.venv/bin/python" -c "import config; config.Config.load()" >/dev/null 2>&1); then
     NEEDS_CONFIG=1
 fi
 
@@ -403,7 +351,7 @@ ENABLED=0
 if [[ "$START_SERVICE" -eq 0 ]]; then
     echo "==> 已安装，按 --no-start 未启动服务"
 elif [[ "$NEEDS_CONFIG" -eq 1 ]]; then
-    echo "==> 已安装，请先填写配置后再启动：$PREFIX/.env"
+    echo "==> 已安装，请先填写 $PREFIX/config.yml 与 /etc/cxbot/env 后再启动"
 else
     echo "==> 启动服务并设置开机自启"
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
@@ -418,13 +366,6 @@ else
     echo "  建议安装：apt install -y bubblewrap；如确需降级（不推荐）可设置 SANDBOX_MODE=plain"
 fi
 
-if "$PREFIX/.venv/bin/python" -c 'import playwright' >/dev/null 2>&1; then
-    echo "==> 已检测到 Playwright，网页抓取会等待 JS 渲染"
-else
-    echo "提示：未安装 Playwright，网页抓取使用 curl；需要 JS 渲染可执行："
-    echo "  $PREFIX/.venv/bin/pip install playwright && $PREFIX/.venv/bin/playwright install chromium"
-fi
-
 if [[ "$ENABLED" -eq 1 ]]; then
     AUTOSTART_LINE="已启用（崩溃后自动重启）"
 else
@@ -434,7 +375,8 @@ fi
 cat <<EOF
 
 安装完成。
-  配置文件：$PREFIX/.env
+  配置文件：$PREFIX/config.yml
+  密钥文件：/etc/cxbot/env
   数据目录：$PREFIX/data
   查看状态：systemctl status $SERVICE_NAME
   实时日志：journalctl -u $SERVICE_NAME -f
@@ -446,7 +388,7 @@ if [[ "$NEEDS_CONFIG" -eq 1 ]]; then
     cat <<EOF
 
 下一步：
-  1) 编辑 $PREFIX/.env，填写 QQ_APP_ID、QQ_CLIENT_SECRET、LLM_API_KEY
+  1) 编辑 $PREFIX/config.yml 填写 bot.app_id 等配置，在 /etc/cxbot/env 填写 QQ_CLIENT_SECRET、LLM_API_KEY 等密钥
   2) 启动并设置开机自启：systemctl enable --now $SERVICE_NAME
 EOF
 elif [[ "$ENABLED" -eq 0 ]]; then

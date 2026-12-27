@@ -1,0 +1,182 @@
+# CXBot 配置文件
+# 复制为 config.yml 后修改；config.yml 不会被安装升级覆盖。
+# 密钥不写在本文件里：*_env 字段填的是系统环境变量名，
+# 这些变量放在环境文件 /etc/cxbot/env（权限 600，systemd 通过 EnvironmentFile 读入）。
+# 文件首行的 version 是配置结构版本，程序更新时会由迁移器自动升级并备份。
+
+version: 1
+
+# QQ 机器人
+bot:
+  app_id: ""
+  client_secret_env: QQ_CLIENT_SECRET
+  token_url: https://api.bot.qq.com/app/getAppAccessToken
+  api_base: https://api.sgroup.qq.com
+  intents: 50331648
+  # 留空使用内置默认提示词
+  system_prompt: ""
+  max_reply_chars: 500
+  log_level: INFO
+  request_timeout: 15
+
+# 对话模型
+llm:
+  base_url: https://api.deepseek.com
+  api_key_env: LLM_API_KEY
+  model: deepseek-flash
+  temperature: 0.8
+  # enabled / disabled
+  thinking: enabled
+  reasoning_effort: low
+  tool_max_tokens: 4096
+  # 可切换的模型列表：id、显示名、base_url（空=沿用上面的 base_url）、
+  # api_key_env（密钥环境变量名）、模型 ID、倍率、是否发送 thinking 参数
+  profiles:
+    - id: deepseek-flash
+      label: DeepSeek-Flash
+      base_url: ""
+      api_key_env: LLM_API_KEY
+      model: deepseek-flash
+      rate: 1.0
+      thinking: true
+
+# 单次输出上限（token）
+output:
+  default_tokens: 65536
+  max_tokens: 393216
+
+# 上下文预算（token）与存储位置
+context:
+  default_tokens: 393216
+  max_tokens: 1048576
+  dir: data/contexts
+  db: data/cxbot.db
+
+workspace:
+  dir: data/workspaces
+  quota_mb: 50
+  admin_quota_mb: 1024
+  cleanup_days: 30
+
+sandbox:
+  # bwrap / auto / plain
+  mode: bwrap
+  network: true
+  cpu_percent: 10
+  memory_mb: 256
+  total_cpu_percent: 50
+  total_memory_mb: 512
+  max_parallel: 0
+
+# 积分额度与计费：每 1000 token 计 1 积分并乘模型倍率
+quota:
+  file: data/quotas.json
+  user_daily: 100
+  user_weekly: 400
+  user_monthly: 1000
+  global_daily: 625
+  global_weekly: 3750
+  global_monthly: 12500
+  tokens_per_credit: 1000
+  credits_per_mb: 10
+  credits_per_second: 100
+  credits_per_mb_network: 1
+
+# 数据文件路径
+files:
+  settings_file: data/settings.json
+  reset_code_file: data/reset_codes.json
+  admin_file: data/admins.json
+  block_file: data/blocked.json
+
+# 附件与文档
+attachment:
+  max_count: 4
+  image_max_mb: 20
+  image_total_mb: 2
+  document_max_count: 3
+  document_max_mb: 10
+  document_max_chars: 8000
+
+# 语音与第三方语音识别
+voice:
+  asr_enabled: false
+  asr_base_url: https://maas.qianwenaiapi.com/api/v1
+  api_key_env: ASR_API_KEY
+  asr_model: fun-asr
+  asr_language: zh
+  asr_timeout: 60
+  asr_max_chars: 2000
+  use_qq_asr_refer: true
+  max_count: 2
+  max_mb: 10
+
+# 网页人工回复控制台
+console:
+  enabled: true
+  host: 0.0.0.0
+  port: 8080
+  file: data/console.json
+  history: 200
+  session_hours: 12
+  upload_mb: 20
+  cookie_secure: false
+
+auto_update:
+  enabled: false
+  schedule: 1h
+  pending_file: update/pending
+  helper_script: /usr/local/lib/cxbot-update.sh
+
+# 图片生成（AI 工具）
+image_gen:
+  enabled: false
+  base_url: ""
+  api_key_env: IMAGE_GEN_API_KEY
+  timeout: 180
+  credits: 10000
+  max_mb: 20
+  sizes:
+    - 1024x1024
+    - 1024x1792
+    - 1792x1024
+  models:
+    - id: gpt-image-2
+      rate: 0.75
+      description: ""
+    - id: gpt-image-2.5
+      rate: 1.0
+      description: ""
+    - id: gpt-image-2.5-flare
+      rate: 1.25
+      description: ""
+    - id: gpt-image-2.5-sunburst
+      rate: 1.5
+      description: ""
+    - id: gpt-image-2.6-flare
+      rate: 1.75
+      description: ""
+    - id: gpt-image-2.6-sunburst
+      rate: 2.0
+      description: ""
+    - id: nano-banana-pro
+      rate: 5.0
+      description: ""
+
+# 联网搜索与网页抓取（DeepSeek 工具 API），按成功调用扣积分
+web:
+  search_enabled: false
+  fetch_enabled: false
+  base_url: https://api.deepseek.com
+  api_key_env: WEB_SEARCH_API_KEY
+  search_count: 5
+  search_credits: 300
+  fetch_credits: 200
+  search_max_chars: 4000
+  fetch_max_chars: 6000
+  timeout: 20
+
+# 新人入群欢迎语
+group_welcome:
+  enabled: true
+  prompt: ""

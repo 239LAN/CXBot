@@ -12,14 +12,13 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from config import DATA_DIR, load_dotenv  # noqa: E402
+from config import DATA_DIR, configured_path  # noqa: E402
 from services.admins import (  # noqa: E402
     add_admins,
     load_admins,
@@ -31,9 +30,7 @@ from services.admins import (  # noqa: E402
 def _admin_file(raw: str | None) -> Path:
     if raw:
         return Path(raw)
-    load_dotenv(BASE_DIR / ".env")
-    configured = os.environ.get("ADMIN_FILE", "").strip()
-    return Path(configured) if configured else DATA_DIR / "admins.json"
+    return configured_path("files.admin_file", DATA_DIR / "admins.json")
 
 
 def main() -> None:

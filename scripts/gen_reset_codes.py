@@ -15,21 +15,18 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from config import load_dotenv  # noqa: E402
+from config import configured_path  # noqa: E402
 from services.reset_codes import ResetCodeError, generate_codes  # noqa: E402
 
 
 def _default_file() -> Path:
-    load_dotenv(BASE_DIR / ".env")
-    configured = os.environ.get("RESET_CODE_FILE", "").strip()
-    return Path(configured) if configured else BASE_DIR / "data" / "reset_codes.json"
+    return configured_path("files.reset_code_file", BASE_DIR / "data" / "reset_codes.json")
 
 
 def main(argv: list[str] | None = None) -> int:
