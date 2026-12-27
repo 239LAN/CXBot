@@ -314,7 +314,7 @@ class Config:
     quota_global_daily: int
     quota_global_weekly: int
     quota_global_monthly: int
-    quota_input_tokens_per_credit: int
+    quota_tokens_per_credit: int
     quota_credits_per_mb: int
     quota_credits_per_second: int
     quota_credits_per_mb_network: int
@@ -416,6 +416,7 @@ class Config:
             "DEEPSEEK_MAX_TOKENS", "OUTPUT_DEFAULT_TOKENS"
         )
         _get_legacy("CONTEXT_MAX_TURNS", "服务端完整上下文（无需配置）")
+        _get_legacy("QUOTA_INPUT_TOKENS_PER_CREDIT", "QUOTA_TOKENS_PER_CREDIT")
 
         context_max_tokens = max(1024, _as_int(context_cap_raw, 1048576))
         default_context_tokens = min(
@@ -495,14 +496,14 @@ class Config:
             ),
             sandbox_max_parallel=max(0, _get_int("SANDBOX_MAX_PARALLEL", 0)),
             quota_file=Path(_get("QUOTA_FILE") or DATA_DIR / "quotas.json"),
-            quota_user_daily=max(0, _get_int("QUOTA_USER_DAILY", 80000)),
-            quota_user_weekly=max(0, _get_int("QUOTA_USER_WEEKLY", 320000)),
-            quota_user_monthly=max(0, _get_int("QUOTA_USER_MONTHLY", 800000)),
-            quota_global_daily=max(0, _get_int("QUOTA_GLOBAL_DAILY", 500000)),
-            quota_global_weekly=max(0, _get_int("QUOTA_GLOBAL_WEEKLY", 3000000)),
-            quota_global_monthly=max(0, _get_int("QUOTA_GLOBAL_MONTHLY", 10000000)),
-            quota_input_tokens_per_credit=max(
-                1, _get_int("QUOTA_INPUT_TOKENS_PER_CREDIT", 4)
+            quota_user_daily=max(0, _get_int("QUOTA_USER_DAILY", 100)),
+            quota_user_weekly=max(0, _get_int("QUOTA_USER_WEEKLY", 400)),
+            quota_user_monthly=max(0, _get_int("QUOTA_USER_MONTHLY", 1000)),
+            quota_global_daily=max(0, _get_int("QUOTA_GLOBAL_DAILY", 625)),
+            quota_global_weekly=max(0, _get_int("QUOTA_GLOBAL_WEEKLY", 3750)),
+            quota_global_monthly=max(0, _get_int("QUOTA_GLOBAL_MONTHLY", 12500)),
+            quota_tokens_per_credit=max(
+                1, _get_int("QUOTA_TOKENS_PER_CREDIT", 1000)
             ),
             quota_credits_per_mb=max(0, _get_int("QUOTA_CREDITS_PER_MB", 10)),
             quota_credits_per_second=max(

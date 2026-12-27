@@ -2049,7 +2049,10 @@ class ChatHandler:
                 await flush()
 
             await self._charge_usage(
-                event.context_key, state.usage, unlimited=unlimited
+                event.context_key,
+                state.usage,
+                unlimited=unlimited,
+                model_rate=state.model_rate,
             )
             logger.debug(
                 "流式第 %d 轮结束：正文 %d 字，思考 %d 字，工具 %d 个，finish=%s，usage=%s",
@@ -2794,9 +2797,14 @@ class ChatHandler:
 
 
     async def _charge_usage(
-        self, scope: str, usage: dict, *, unlimited: bool = False
+        self,
+        scope: str,
+        usage: dict,
+        *,
+        unlimited: bool = False,
+        model_rate: float = 1.0,
     ) -> int:
-        """按 API 返回的真实 usage 扣积分；管理员不计费。"""
+        """按 API 返回的真实 usage 扣积分，乘实际命中模型的倍率；管理员不计费。"""
         if not usage:
             logger.warning("模型响应未返回 usage，本次不扣积分：%s", scope)
             return 0
@@ -2818,13 +2826,17 @@ class ChatHandler:
             )
             return 0
         credits = await self._quota.charge(
-            scope, input_tokens=input_tokens, output_tokens=output_tokens
+            scope,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model_rate=model_rate,
         )
         logger.info(
-            "计费 %s：输入 %d tokens / 输出 %d tokens → %d 积分",
+            "计费 %s：输入 %d tokens / 输出 %d tokens × %gx → %d 积分",
             scope,
             input_tokens,
             output_tokens,
+            model_rate,
             credits,
         )
         return credits
@@ -3007,7 +3019,9 @@ class ChatHandler:
             if run_state is not None and answer:
                 run_state.partial = answer
                 run_state.answer = answer
-            await self._charge_usage(key, usage, unlimited=unlimited)
+            await self._charge_usage(
+                key, usage, unlimited=unlimited, model_rate=state.model_rate
+            )
             if not state.tool_calls:
                 if state.finish_reason == "length":
                     self._mark_needs_continue(key, True, task_id)

@@ -23,8 +23,7 @@ class QuotaManager:
     """按真实 token / 文件大小扣积分，并检查用户与全站三层限额。
 
     计费规则（各维度独立向上取整）：
-    - 输入：1 积分 = N 个输入 token（默认 4）
-    - 输出：1 积分 = 1 个输出 token
+    - Token：每 1000 个 token 计 1 积分，再乘模型倍率（默认 1000）
     - 文件：10 积分 = 1MB（默认）
     - 沙箱命令：100 积分 / 秒（默认）
     - 沙箱流量：1 积分 / 1MB（双向，默认）
@@ -42,7 +41,7 @@ class QuotaManager:
         global_daily: int = 500000,
         global_weekly: int = 3000000,
         global_monthly: int = 10000000,
-        input_tokens_per_credit: int = 4,
+        tokens_per_credit: int = 1000,
         credits_per_mb: int = 10,
         credits_per_second: int = 100,
         credits_per_mb_network: int = 1,
@@ -58,7 +57,7 @@ class QuotaManager:
             "week": max(0, global_weekly),
             "month": max(0, global_monthly),
         }
-        self._input_tokens_per_credit = max(1, input_tokens_per_credit)
+        self._tokens_per_credit = max(1, tokens_per_credit)
         self._credits_per_mb = max(0, credits_per_mb)
         self._credits_per_second = max(0, credits_per_second)
         self._credits_per_mb_network = max(0, credits_per_mb_network)
@@ -76,12 +75,16 @@ class QuotaManager:
         sandbox_seconds: float = 0.0,
         network_bytes: int = 0,
         credits: int = 0,
+        model_rate: float = 1.0,
     ) -> int:
-        """按各维度向上取整计算积分；credits 为固定积分（如图片生成）。"""
-        input_credits = math.ceil(
-            max(0, input_tokens) / self._input_tokens_per_credit
+        """按各维度向上取整计算积分；credits 为固定积分（如图片生成）。
+
+        token 计费：总 token × 模型倍率 / 每积分 token 数，向上取整。
+        """
+        rate = max(0.0, float(model_rate))
+        tokens_credits = math.ceil(
+            max(0, input_tokens + output_tokens) * rate / self._tokens_per_credit
         )
-        output_credits = math.ceil(max(0, output_tokens))
         file_credits = math.ceil(
             max(0, file_bytes) * self._credits_per_mb / MB
         )
@@ -93,8 +96,7 @@ class QuotaManager:
         )
         return (
             max(0, credits)
-            + input_credits
-            + output_credits
+            + tokens_credits
             + file_credits
             + sandbox_credits
             + network_credits
@@ -110,6 +112,7 @@ class QuotaManager:
         sandbox_seconds: float = 0.0,
         network_bytes: int = 0,
         credits: int = 0,
+        model_rate: float = 1.0,
     ) -> int:
         """按真实用量扣积分，同时计入用户/群与全站账户。返回本次积分。"""
         credits = self.cost(
@@ -119,6 +122,7 @@ class QuotaManager:
             sandbox_seconds=sandbox_seconds,
             network_bytes=network_bytes,
             credits=credits,
+            model_rate=model_rate,
         )
         if credits <= 0:
             return 0

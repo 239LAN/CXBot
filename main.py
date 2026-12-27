@@ -71,7 +71,7 @@ async def run(config: Config) -> None:
             global_daily=config.quota_global_daily,
             global_weekly=config.quota_global_weekly,
             global_monthly=config.quota_global_monthly,
-            input_tokens_per_credit=config.quota_input_tokens_per_credit,
+            tokens_per_credit=config.quota_tokens_per_credit,
             credits_per_mb=config.quota_credits_per_mb,
             credits_per_second=config.quota_credits_per_second,
             credits_per_mb_network=config.quota_credits_per_mb_network,

@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.10-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.11-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -164,7 +164,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.10-install.sh
+sudo bash cxbot-1.2.11-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/.env` 填写配置，再执行：
@@ -229,8 +229,8 @@ Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPE
 | `WORKSPACE_CLEANUP_DAYS` | 未访问文件自动清理天数，默认 30 |
 | `QUOTA_CREDITS_PER_SECOND` | 沙箱每秒积分，默认 100 |
 | `QUOTA_CREDITS_PER_MB_NET` | 沙箱每 MB 流量积分，双向计费，默认 1 |
-| `QUOTA_USER_DAILY/WEEKLY/MONTHLY` | 用户与群额度，默认 80000 / 320000 / 800000 |
-| `QUOTA_GLOBAL_DAILY/WEEKLY/MONTHLY` | 全站额度，默认 500000 / 3000000 / 10000000 |
+| `QUOTA_USER_DAILY/WEEKLY/MONTHLY` | 用户与群额度，默认 100 / 400 / 1000 |
+| `QUOTA_GLOBAL_DAILY/WEEKLY/MONTHLY` | 全站额度，默认 625 / 3750 / 12500 |
 | `ADMIN_FILE` | 管理员名单文件，默认 `data/admins.json` |
 | `BLOCK_FILE` | 黑名单文件，默认 `data/blocked.json` |
 | `OUTPUT_DEFAULT_TOKENS` | 默认单次输出上限，单位 token，默认 65536，会话里可用 `/length` 调整 |
@@ -242,7 +242,7 @@ Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPE
 | `AUTO_UPDATE_ENABLED` | 是否开启自动更新，默认 `off` |
 | `AUTO_UPDATE_SCHEDULE` | 检查间隔，默认 `1h`；也可写 5 段 cron，如 `0 */6 * * *` |
 
-计费规则：1 积分 = 1 输出 token = 4 输入 token = 1/10 MB 文件，各维度向上取整。
+计费规则：每 1000 个 token 计 1 积分，再乘模型倍率；1/10 MB 文件计 1 积分；各维度向上取整。
 
 ## 管理
 

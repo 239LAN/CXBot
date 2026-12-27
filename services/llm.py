@@ -47,6 +47,7 @@ class StreamState:
     tool_calls: list[dict] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
     finish_reason: str = ""
+    model_rate: float = 1.0  # 实际命中模型的倍率，用于 token 计费
 
 
 class LLMClient:
@@ -175,6 +176,8 @@ class LLMClient:
         errors: list[str] = []
         order = self._attempt_order(preferred_model)
         for index, profile in enumerate(order):
+            if state is not None:
+                state.model_rate = profile.rate
             try:
                 return await self._chat_once(
                     profile,
@@ -313,6 +316,7 @@ class LLMClient:
                 state.tool_calls = []
                 state.finish_reason = ""
                 state.usage = {}
+                state.model_rate = profile.rate
             yielded = False
             try:
                 async with contextlib.aclosing(
