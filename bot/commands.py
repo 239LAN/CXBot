@@ -447,14 +447,6 @@ class CommandRouter:
             for index, profile in enumerate(profiles, 1):
                 mark = "  ← 当前" if profile.id == current else ""
                 lines.append(f"{index}. {profile.label}{mark}")
-            lines.append("")
-            lines.append(
-                "Auto 模式按倍率从低到高依次尝试，直到成功；"
-                "选定某个模型后只重试该模型，失败不再自动切换。"
-            )
-            lines.append(
-                "发送 /model <序号> 切换，/model 0 或 /model default 恢复 Auto。"
-            )
             return "\n".join(lines)
 
         if raw in ("0", "default", "auto", "默认", "自动"):
