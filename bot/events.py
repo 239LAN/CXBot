@@ -194,10 +194,8 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
         forward = _forward_of(data)
         if not content and not attachments and not forward:
             return None
-        mentioned = (
-            event_type == "GROUP_AT_MESSAGE_CREATE"
-            or bool(_MENTION_RE.search(raw_content))
-        )
+        # 只有 @机器人 消息事件才算被 @；全部消息模式下内容里 @ 了别的成员不能算
+        mentioned = event_type == "GROUP_AT_MESSAGE_CREATE"
         return MessageEvent(
             kind="group",
             msg_id=msg_id,

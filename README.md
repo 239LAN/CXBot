@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.9-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.10-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -33,6 +33,7 @@
 
 - 在会话空间执行 shell 命令，默认使用 bubblewrap 沙箱，单任务 0.1 核 / 256MB，全局 0.5 核 / 512MB
 - 沙箱可访问外网，需要查网页时由模型用 curl 抓取
+- 联网搜索与网页抓取：接入 DeepSeek 工具 API，两个工具分别由开关控制，按成功调用扣积分，管理员免费；搜索密钥留空时不下发
 - 命令可带理由参数，过程展示直接显示理由
 - 把消息附件保存到会话空间，先按空间余量核对，放不下直接报错不截断
 - 查看空间中的图片，压缩后放进模型上下文
@@ -163,7 +164,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.9-install.sh
+sudo bash cxbot-1.2.10-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/.env` 填写配置，再执行：
@@ -204,6 +205,13 @@ Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPE
 | `LLM_REASONING_EFFORT` | 默认思考强度，默认 `low` |
 | `LLM_TEMPERATURE` | 采样温度，默认 0.8，思考模式下不生效 |
 | `LLM_TOOL_MAX_TOKENS` | 工具调用时的输出上限，默认 4096 |
+| `WEB_SEARCH_ENABLED` / `WEB_FETCH_ENABLED` | 联网搜索 / 网页抓取开关，默认关闭 |
+| `WEB_SEARCH_API_KEY` | 联网搜索与抓取密钥，DeepSeek 官方 API 密钥；留空时两个工具不下发 |
+| `WEB_SEARCH_BASE_URL` | 联网工具接口地址，默认 `https://api.deepseek.com` |
+| `WEB_SEARCH_COUNT` | 搜索默认返回条数，1-20，默认 5 |
+| `WEB_SEARCH_CREDITS` / `WEB_FETCH_CREDITS` | 每次成功搜索 / 抓取消耗的积分，默认 300 / 200，管理员免费 |
+| `WEB_SEARCH_MAX_CHARS` / `WEB_FETCH_MAX_CHARS` | 返回给模型的字数上限，默认 4000 / 6000 |
+| `WEB_TOOL_TIMEOUT` | 联网工具单次请求超时秒数，默认 20 |
 | `ASR_ENABLED` | 是否启用第三方 Fun-ASR，默认关闭；开启后需配置 `ASR_API_KEY` |
 | `ASR_BASE_URL` / `ASR_API_KEY` / `ASR_MODEL` | Fun-ASR 录音文件转写接口，`ASR_API_KEY` 留空时只使用 QQ 自带识别文本 |
 | `USE_QQ_ASR_REFER` | 是否优先使用 QQ 语音参考文本，默认开启 |

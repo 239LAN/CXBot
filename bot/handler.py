@@ -52,6 +52,7 @@ from services.context import (
 )
 from services.continuation import ContinuationStore
 from services.llm import LLMClient, LLMError, StreamState
+from services.webtools import FETCH_TOOL, SEARCH_TOOL, WebTools, WebToolsError
 from services.imagegen import ImageClient, ImageError, TOOL_NAME as IMAGE_TOOL_NAME
 from services.imaging import image_dimensions, prepare_image
 from services.markdown import close_fences, split_markdown_chunks_with_rest, tail_after
@@ -176,6 +177,9 @@ class RunState:
     context_written: bool = False  # 本轮任务是否已收尾，避免重复收尾
     stream_count: int = 0  # 已创建的流式消息条数
     next_seq: int = 1  # 下一条被动回复可用的 msg_seq
+    progress: object | None = None  # ProgressTracker，取消时补发未发出的工具提示
+    progress_on: bool = False  # 过程显示是否开启
+    progress_sent: int = 0  # 已经发出的工具提示条数
 
 
 @dataclass
@@ -269,6 +273,12 @@ class ProgressTracker:
             item = ProgressItem(f"生成图片：{_short(prompt, 40)}")
         elif name == VIEW_IMAGE_TOOL:
             item = ProgressItem(f"查看图片{_short(path or '图片', 60)}")
+        elif name == SEARCH_TOOL:
+            query = _tool_arg(arguments, "query")
+            item = ProgressItem(f"搜索{_short(query or '内容', 60)}")
+        elif name == FETCH_TOOL:
+            url = _tool_arg(arguments, "url")
+            item = ProgressItem(f"抓取网页{_short(url or '', 60)}")
         else:
             # 未知工具统一用中文描述，不给用户看英文工具 id
             item = ProgressItem("调用工具")
@@ -449,6 +459,7 @@ class ChatHandler:
         console: ManualConsole | None = None,
         updater=None,
         continuations: ContinuationStore | None = None,
+        web: WebTools | None = None,
     ) -> None:
         self._config = config
         self._api = api
@@ -461,6 +472,7 @@ class ChatHandler:
         self._admins = admins
         self._image = image
         self._asr = asr
+        self._web = web
         self._blocks = blocks or BlockStore(config.block_file)
         self._console = console
         self._updater = updater
@@ -673,6 +685,18 @@ class ChatHandler:
         if remaining_slots <= 0:
             logger.warning("被动回复次数已用完，无法发送取消提示：%s", event.msg_id)
             return
+        # 过程显示开启时，把已经调用但还没发出去的工具提示补上
+        progress_lines: list[str] = []
+        for state in states:
+            tracker = state.progress
+            if not state.progress_on or tracker is None:
+                continue
+            items = getattr(tracker, "items", [])
+            for item in items[state.progress_sent :]:
+                line = f"[{item.label}]"
+                if line not in progress_lines:
+                    progress_lines.append(line)
+        pieces: list[str] = []
         if partial and not streamed:
             # 给取消结果预留空间，和部分内容合并成一次回复，避免占用额外被动次数
             cap = max(
@@ -681,16 +705,12 @@ class ChatHandler:
             )
             if len(partial) > cap:
                 partial = partial[:cap].rstrip() + "…"
-            await self._reply(
-                event,
-                partial + "\n\n已取消当前会话的任务。",
-                start_seq=start_seq,
-            )
-        else:
-            # 流式消息或已发文件占用的序号之后继续，避免 msg_seq 重复
-            await self._reply(
-                event, "已取消当前会话的任务。", start_seq=start_seq
-            )
+            pieces.append(partial)
+        if progress_lines:
+            pieces.append("\n".join(progress_lines))
+        pieces.append("已取消当前会话的任务。")
+        # 流式消息或已发文件占用的序号之后继续，避免 msg_seq 重复
+        await self._reply(event, "\n\n".join(pieces), start_seq=start_seq)
 
     async def _handle_event(self, event: MessageEvent, state: RunState | None = None) -> None:
         key = event.context_key
@@ -1573,6 +1593,9 @@ class ChatHandler:
         # 任何“替换已下发前缀”的写法都会触发 QQ 40111001。
         body_limit = max(300, STREAM_SAFE_CHARS - len(CONTINUE_HINT) - 16)
         progress = None if progress_mode == "off" else ProgressTracker()
+        if run_state is not None:
+            run_state.progress = progress
+            run_state.progress_on = progress is not None
         full_answer = ""
         generated_all = ""  # 本轮模型产出的全部正文（含超出展示上限的部分，落盘用）
         answer = ""
@@ -1856,6 +1879,8 @@ class ChatHandler:
                 line = line[:body_limit]
             append_body(line)
             await flush(force=True)
+            if run_state is not None and progress is not None:
+                run_state.progress_sent = len(progress.items)
 
         async def flush(force: bool = False) -> None:
             async with flush_lock:
@@ -2284,6 +2309,7 @@ class ChatHandler:
             self._workspace.schemas()
             + [SEND_FILE_SCHEMA, SAVE_ATTACHMENT_SCHEMA, VIEW_IMAGE_SCHEMA]
             + self._image.schemas()
+            + (self._web.schemas() if self._web is not None else [])
             + [BOT_COMMAND_SCHEMA]
         )
 
@@ -2332,6 +2358,8 @@ class ChatHandler:
             return await self._view_image(event, arguments, image_sink)
         if tool_name == BOT_COMMAND_TOOL:
             return await self._run_bot_command(event, arguments)
+        if tool_name in (SEARCH_TOOL, FETCH_TOOL):
+            return await self._run_web_tool(event, tool_name, arguments, unlimited)
 
         usage: dict = {}
         result = await self._workspace.execute(
@@ -2644,6 +2672,56 @@ class ChatHandler:
         credits = await self._quota.charge(event.context_key, file_bytes=len(data))
         return f"已发送文件 {file_name}（{len(data)} 字节，{credits} 积分）"
 
+    async def _run_web_tool(
+        self,
+        event: MessageEvent,
+        tool_name: str,
+        arguments: str,
+        unlimited: bool = False,
+    ) -> str:
+        """AI 工具：联网搜索 / 网页抓取，按次扣积分；失败或空结果不扣费。"""
+        if self._web is None:
+            return "联网工具未启用"
+        if tool_name == SEARCH_TOOL:
+            if not self._web.search_enabled:
+                return "联网搜索未启用"
+            cost = self._web.search_credits
+            label = "搜索"
+        else:
+            if not self._web.fetch_enabled:
+                return "网页抓取未启用"
+            cost = self._web.fetch_credits
+            label = "网页抓取"
+        try:
+            if tool_name == SEARCH_TOOL:
+                query, count = self._web.parse_search(arguments)
+            else:
+                url, max_chars = self._web.parse_fetch(arguments)
+        except WebToolsError as exc:
+            return f"{label}失败：{exc}"
+        if not unlimited and cost > 0:
+            remaining = await self._quota.remaining(event.context_key)
+            if cost > remaining:
+                return (
+                    f"{label}失败：额度不足（本次需要 {cost} 积分，"
+                    f"剩余 {remaining} 积分）。可以用 /quota 查看用量。"
+                )
+        try:
+            if tool_name == SEARCH_TOOL:
+                result, billable = await self._web.search(query, count)
+            else:
+                result, billable = await self._web.fetch(url, max_chars)
+        except WebToolsError as exc:
+            return f"{label}失败：{exc}"
+        except Exception:
+            logger.exception("联网工具异常：%s", tool_name)
+            return f"{label}失败：服务异常，请稍后重试"
+        credits = 0
+        if billable and not unlimited and cost > 0:
+            credits = await self._quota.charge(event.context_key, credits=cost)
+        suffix = f"\n\n（本次{label}消耗 {credits} 积分）" if credits else ""
+        return result + suffix
+
     async def _generate_image(
         self,
         event: MessageEvent,
@@ -2894,6 +2972,9 @@ class ChatHandler:
         answer = ""
         started_at = time.monotonic()
         progress = None if progress_mode == "off" else ProgressTracker()
+        if run_state is not None:
+            run_state.progress = progress
+            run_state.progress_on = progress is not None
         reasoning_text = ""
         display_parts: list[str] = []
 

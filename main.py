@@ -27,6 +27,7 @@ from services.quota import QuotaManager
 from services.reset_codes import ResetCodeStore
 from services.sandbox import CommandSandbox
 from services.updater import Updater
+from services.webtools import WebTools
 from services.workspace import WorkspaceTools
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ async def run(config: Config) -> None:
         blocks = BlockStore(config.block_file)
         asr = ASRClient(config, session)
         image = ImageClient(config, session)
+        web = WebTools(config, session)
 
         async def context_limit(key: str) -> int:
             """控制台按该会话的实际 /context 设置裁剪展示内容。"""
@@ -135,6 +137,7 @@ async def run(config: Config) -> None:
             console=console,
             updater=updater,
             continuations=continuations,
+            web=web,
         )
         gateway = GatewayClient(
             config,

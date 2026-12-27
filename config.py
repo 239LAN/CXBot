@@ -372,6 +372,17 @@ class Config:
     group_welcome_prompt: str
     group_welcome_prompt_max_chars: int
 
+    web_search_enabled: bool
+    web_fetch_enabled: bool
+    web_search_base_url: str
+    web_search_api_key: str
+    web_search_count: int
+    web_search_credits: int
+    web_fetch_credits: int
+    web_search_max_chars: int
+    web_fetch_max_chars: int
+    web_tool_timeout: float
+
     @classmethod
     def from_env(cls) -> "Config":
         load_dotenv(BASE_DIR / ".env")
@@ -420,6 +431,10 @@ class Config:
         ).rstrip("/")
         llm_model = _llm_value("LLM_MODEL", "deepseek-flash")
         llm_profiles = _load_llm_profiles(llm_base_url, llm_model, llm_api_key)
+        web_search_api_key = _get("WEB_SEARCH_API_KEY")
+        web_search_base_url = _get(
+            "WEB_SEARCH_BASE_URL", "https://api.deepseek.com"
+        ).rstrip("/")
         image_gen_base_url = (
             _get("IMAGE_GEN_BASE_URL") or llm_base_url
         ).rstrip("/")
@@ -577,4 +592,22 @@ class Config:
             group_welcome_enabled=_get_bool("GROUP_WELCOME_ENABLED", True),
             group_welcome_prompt=_get("GROUP_WELCOME_PROMPT")[:MAX_WELCOME_PROMPT_CHARS],
             group_welcome_prompt_max_chars=MAX_WELCOME_PROMPT_CHARS,
+            web_search_enabled=(
+                _get_bool("WEB_SEARCH_ENABLED", False) and bool(web_search_api_key)
+            ),
+            web_fetch_enabled=(
+                _get_bool("WEB_FETCH_ENABLED", False) and bool(web_search_api_key)
+            ),
+            web_search_base_url=web_search_base_url,
+            web_search_api_key=web_search_api_key,
+            web_search_count=max(1, min(20, _get_int("WEB_SEARCH_COUNT", 5))),
+            web_search_credits=max(0, _get_int("WEB_SEARCH_CREDITS", 300)),
+            web_fetch_credits=max(0, _get_int("WEB_FETCH_CREDITS", 200)),
+            web_search_max_chars=max(
+                300, _get_int("WEB_SEARCH_MAX_CHARS", 4000)
+            ),
+            web_fetch_max_chars=max(
+                300, _get_int("WEB_FETCH_MAX_CHARS", 6000)
+            ),
+            web_tool_timeout=max(5.0, _get_float("WEB_TOOL_TIMEOUT", 20.0)),
         )
