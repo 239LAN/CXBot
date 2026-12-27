@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.14-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.15-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -137,7 +137,7 @@
 - 验证码每 30 秒刷新，登录有效期默认 12 小时
 - 浏览器打开 `http://服务器IP:8080`，输入验证码登录
 - 左侧列出所有会话，右侧查看完整消息记录
-- 实时显示 AI 的思考、工具调用与正在生成的内容
+- 实时流式显示 AI 的思考、工具调用与正在生成的内容，无论会话是否开启流式、思考显示或过程显示；思考可展开，工具调用以灰色小字显示
 - 默认仍由 AI 自动回复，点击「人工接管」后该会话的新消息只进入网页，不再自动回复
 - 在网页输入框直接发送回复，走 QQ 被动回复，受 5 分钟窗口与 4/5 条回复次数限制
 - 点「图片/文件」按钮可直接发送图片或文件，图片按图片消息发送，群聊文件需 ≤5MB，输入框内容会作为附带文字
@@ -164,7 +164,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.14-install.sh
+sudo bash cxbot-1.2.15-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：

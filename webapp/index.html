@@ -261,13 +261,20 @@
   .live .who { color: var(--muted); }
   .live .bubble {
     background: #eef4ff; border: 1px solid #dbe7ff; color: #1e3a8a;
-    font-size: 13px;
+    font-size: 13px; white-space: pre-wrap;
   }
-  .live .bubble::after {
-    content: "▍"; margin-left: 2px; color: var(--accent);
-    animation: blink 1s steps(1) infinite;
+  .live .live-item + .live-item { margin-top: 6px; }
+  .live details.think summary {
+    cursor: pointer; color: var(--muted); font-size: 12px;
+    list-style: none; user-select: none;
   }
-  @keyframes blink { 50% { opacity: 0; } }
+  .live details.think summary::-webkit-details-marker { display: none; }
+  .live details.think .think-body {
+    color: var(--muted); font-size: 12px; white-space: pre-wrap;
+    margin-top: 4px; padding-left: 10px; border-left: 2px solid var(--line);
+  }
+  .live .tool-line { color: var(--muted); font-size: 12px; line-height: 1.6; }
+  .live .answer-line { white-space: pre-wrap; }
   #login {
     position: fixed; inset: 0; z-index: 30;
     background: rgba(244, 245, 247, .97);
@@ -343,6 +350,7 @@ let sessions = [];
 let currentKey = null;
 let currentHeld = false;
 let currentLive = null;
+let thinkingOpen = false;
 let authed = false;
 let uploadMb = 20;
 let ws = null;
@@ -458,7 +466,7 @@ function renderSessions() {
     const preview = document.createElement('div');
     preview.className = 'preview';
     if (item.live) {
-      preview.textContent = '实时 · ' + (item.live.text || 'AI 正在处理…');
+      preview.textContent = '实时 · ' + livePreviewText(item.live);
     } else {
       preview.textContent = item.preview || '（无文本）';
     }
@@ -547,22 +555,63 @@ function renderMessages(messages) {
   renderLive();
 }
 
+function livePreviewText(live) {
+  if (!live) return '';
+  if (Array.isArray(live.items)) {
+    const last = live.items[live.items.length - 1];
+    return last && last.text ? last.text : 'AI 正在处理…';
+  }
+  return live.text || 'AI 正在处理…';
+}
+
 function renderLive() {
   const box = $('messages');
   const old = document.getElementById('liveMsg');
   if (old) old.remove();
-  if (!currentLive || !currentLive.text) return;
+  if (!currentLive) return;
+  const items = Array.isArray(currentLive.items)
+    ? currentLive.items
+    : (currentLive.text
+      ? [{ type: currentLive.kind === 'tool' ? 'tool'
+        : currentLive.kind === 'answer' ? 'answer' : 'thinking', text: currentLive.text }]
+      : []);
+  if (!items.length) return;
   const wrap = document.createElement('div');
   wrap.id = 'liveMsg';
   wrap.className = 'msg live';
   const who = document.createElement('div');
   who.className = 'who';
-  const label = currentLive.kind === 'tool' ? '工具调用'
-    : currentLive.kind === 'answer' ? '生成中' : '思考中';
-  who.textContent = `AI · ${label}`;
+  who.textContent = 'AI · 实时';
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
-  bubble.textContent = currentLive.text;
+  for (const item of items) {
+    if (!item || !item.text) continue;
+    if (item.type === 'thinking') {
+      const details = document.createElement('details');
+      details.className = 'live-item think';
+      if (thinkingOpen) details.open = true;
+      details.addEventListener('toggle', () => { thinkingOpen = details.open; });
+      const summary = document.createElement('summary');
+      summary.textContent = '思考过程';
+      const body = document.createElement('div');
+      body.className = 'think-body';
+      body.textContent = item.text;
+      details.appendChild(summary);
+      details.appendChild(body);
+      bubble.appendChild(details);
+    } else if (item.type === 'tool') {
+      const line = document.createElement('div');
+      line.className = 'live-item tool-line';
+      line.textContent = item.text;
+      bubble.appendChild(line);
+    } else {
+      const line = document.createElement('div');
+      line.className = 'live-item answer-line';
+      line.textContent = item.text;
+      bubble.appendChild(line);
+    }
+  }
+  if (!bubble.childNodes.length) return;
   wrap.appendChild(who);
   wrap.appendChild(bubble);
   box.appendChild(wrap);

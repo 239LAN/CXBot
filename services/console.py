@@ -168,10 +168,43 @@ class ManualConsole:
             except Exception:
                 self._ws.discard(ws)
 
-    async def publish(self, key: str, kind: str, text: str) -> None:
-        """实时推送 AI 的思考、工具调用与生成进度（不写入历史）。"""
-        live = {"kind": kind, "text": text or "", "ts": time.time()}
-        self._live[key] = live
+    async def publish(
+        self, key: str, kind: str, text: str, *, new: bool = False
+    ) -> None:
+        """把思考、工具调用与生成内容并入实时状态并推送（不写入历史）。
+
+        实时状态按发生顺序累积成 items 列表，前面的思考、工具链不会被后来的内容覆盖：
+        - thinking / answer：更新同类型最后一条的全文（没有就新增一条）
+        - tool：每次追加一条工具提示，前端以灰色小字显示，不带中括号
+        """
+        live = None if new else self._live.get(key)
+        if not isinstance(live, dict) or not isinstance(live.get("items"), list):
+            live = {"items": [], "ts": time.time()}
+            self._live[key] = live
+        items = live["items"]
+        content = text or ""
+        if kind == "tool":
+            if (
+                items
+                and items[-1].get("type") == "thinking"
+                and items[-1].get("text") == "AI 正在思考…"
+            ):
+                items.pop()
+            items.append({"type": "tool", "text": content})
+        elif kind in ("thinking", "answer"):
+            if kind == "answer" and items:
+                if (
+                    items[-1].get("type") == "thinking"
+                    and items[-1].get("text") == "AI 正在思考…"
+                ):
+                    items.pop()
+            if items and items[-1].get("type") == kind:
+                items[-1]["text"] = content
+            else:
+                items.append({"type": kind, "text": content})
+        else:
+            items.append({"type": "status", "text": content})
+        live["ts"] = time.time()
         await self._broadcast({"type": "live", "key": key, "live": live})
 
     async def clear_live(self, key: str) -> None:

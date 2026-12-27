@@ -1599,10 +1599,11 @@ class ChatHandler:
         # 流式正文严格追加：首帧固定 STREAM_PREFIX，之后只增不减。
         # 任何“替换已下发前缀”的写法都会触发 QQ 40111001。
         body_limit = max(300, STREAM_SAFE_CHARS - len(CONTINUE_HINT) - 16)
-        progress = None if progress_mode == "off" else ProgressTracker()
+        progress = ProgressTracker()
+        qq_progress = progress_mode != "off"
         if run_state is not None:
             run_state.progress = progress
-            run_state.progress_on = progress is not None
+            run_state.progress_on = qq_progress
         full_answer = ""
         generated_all = ""  # 本轮模型产出的全部正文（含超出展示上限的部分，落盘用）
         answer = ""
@@ -1636,16 +1637,18 @@ class ChatHandler:
         live_at = 0.0
         live_lock = asyncio.Lock()
 
-        async def publish_live(kind: str, text: str, force: bool = False) -> None:
+        async def publish_live(
+            kind: str, text: str, force: bool = False, new: bool = False
+        ) -> None:
             nonlocal live_at
             if console is None:
                 return
             now = time.monotonic()
             async with live_lock:
-                if not force and now - live_at < 0.8:
+                if not force and now - live_at < 0.5:
                     return
                 live_at = now
-            await console.publish(event.context_key, kind, text)
+            await console.publish(event.context_key, kind, text, new=new)
 
         def append_body(text: str, limit: int | None = None) -> None:
             """向流式正文追加内容，只追加不修改，超过安全上限后丢弃。"""
@@ -1887,7 +1890,7 @@ class ChatHandler:
                 line = line[:body_limit]
             append_body(line)
             await flush(force=True)
-            if run_state is not None and progress is not None:
+            if run_state is not None and qq_progress:
                 run_state.progress_sent = len(progress.items)
 
         async def flush(force: bool = False) -> None:
@@ -1919,7 +1922,7 @@ class ChatHandler:
             try:
                 await push(part)
                 if answer:
-                    await publish_live("answer", answer[-200:])
+                    await publish_live("answer", answer)
             except QQBotAPIError:
                 stream_broken = True
                 logger.exception("流式分片发送失败：%s", event.user_openid)
@@ -1933,12 +1936,16 @@ class ChatHandler:
             elapsed = max(1, int(round(time.monotonic() - thinking_started_at)))
             append_body(f"\n[已思考(用时{elapsed}秒)]\n\n")
 
+        console_thinking = ""
+
         async def on_reasoning(chunk: str) -> None:
             nonlocal reasoning_text, thinking_chars, thinking_header
-            nonlocal thinking_started_at, in_thinking
+            nonlocal thinking_started_at, in_thinking, console_thinking
             if len(reasoning_text) < 4000:
                 reasoning_text += chunk
-            await publish_live("thinking", reasoning_text[-200:])
+            if len(console_thinking) < 20000:
+                console_thinking += chunk
+            await publish_live("thinking", console_thinking)
             if not thinking_display:
                 return
             if not thinking_header:
@@ -1980,7 +1987,7 @@ class ChatHandler:
 
         # 不预先创建空流式消息：等出现实际内容（正文/思考/过程）时再懒创建，
         # 否则模型长时间思考或任务被取消时会在 QQ 留下一条空消息。
-        await publish_live("thinking", "AI 正在思考…", True)
+        await publish_live("thinking", "AI 正在思考…", True, new=True)
 
         round_limit = self._round_limit(unlimited)
         _round = 0
@@ -1997,7 +2004,7 @@ class ChatHandler:
                         thinking_enabled=thinking_enabled,
                         reasoning_effort=reasoning_effort,
                         system_suffix=system_suffix,
-                        on_reasoning=on_reasoning if thinking_display else None,
+                        on_reasoning=on_reasoning,
                         preferred_model=model_id,
                     )
                 ) as stream:
@@ -2150,14 +2157,14 @@ class ChatHandler:
                 arguments = call["function"]["arguments"]
                 tool_call_id = call["id"]
                 logger.info("调用工具 %s：%s", tool_name, arguments[:200])
-                if progress is not None:
-                    progress.record(tool_name, arguments)
-                    await publish_live("tool", progress.render(), True)
-                    label = progress.last_label
-                    if label:
-                        # 过程信息只能追加在已下发内容之后，不能改写前缀；
-                        # 装不下时另起一条消息，优先把调用链发完
-                        await emit_progress(label)
+                progress.record(tool_name, arguments)
+                label = progress.last_label
+                if label:
+                    await publish_live("tool", label, True)
+                if qq_progress and label:
+                    # 过程信息只能追加在已下发内容之后，不能改写前缀；
+                    # 装不下时另起一条消息，优先把调用链发完
+                    await emit_progress(label)
                 if tool_name == SHOW_FILE_TOOL:
                     result = await run_tool_with_heartbeat(
                         show_file_to_user(arguments)
@@ -2991,34 +2998,68 @@ class ChatHandler:
         image_sink: list[tuple[str, str]] = []
         console = getattr(self, "_console", None)
         if console is not None:
-            await console.publish(event.context_key, "thinking", "AI 正在思考…")
+            await console.publish(
+                event.context_key, "thinking", "AI 正在思考…", new=True
+            )
         limit = output_limit or self._default_output_tokens()
         tool_schemas = self._tool_schemas() if tools is None else tools
         system_suffix = "" if markdown else PLAIN_TEXT_SUFFIX
         answer = ""
         started_at = time.monotonic()
-        progress = None if progress_mode == "off" else ProgressTracker()
+        progress = ProgressTracker()
+        qq_progress = progress_mode != "off"
         if run_state is not None:
             run_state.progress = progress
-            run_state.progress_on = progress is not None
+            run_state.progress_on = qq_progress
         reasoning_text = ""
+        console_thinking = ""
+        live_answer = ""
+        live_at = 0.0
         display_parts: list[str] = []
 
         round_limit = self._round_limit(unlimited)
         _round = 0
         while True:
             state = StreamState()
+            answer = ""
+
+            async def on_reasoning(chunk: str) -> None:
+                nonlocal console_thinking, live_at
+                if len(console_thinking) < 20000:
+                    console_thinking += chunk
+                if console is None:
+                    return
+                now = time.monotonic()
+                if now - live_at < 0.5:
+                    return
+                live_at = now
+                await console.publish(key, "thinking", console_thinking)
+
             try:
-                answer, usage = await self._llm.chat(
-                    working,
-                    tools=tool_schemas,
-                    state=state,
-                    max_tokens=max_tokens,
-                    thinking_enabled=thinking_enabled,
-                    reasoning_effort=reasoning_effort,
-                    system_suffix=system_suffix,
-                    preferred_model=model_id,
-                )
+                async with contextlib.aclosing(
+                    self._llm.stream_chat(
+                        working,
+                        tools=tool_schemas,
+                        state=state,
+                        max_tokens=max_tokens,
+                        thinking_enabled=thinking_enabled,
+                        reasoning_effort=reasoning_effort,
+                        system_suffix=system_suffix,
+                        on_reasoning=on_reasoning,
+                        preferred_model=model_id,
+                    )
+                ) as stream:
+                    async for delta in stream:
+                        if not delta:
+                            continue
+                        answer += delta
+                        live_answer += delta
+                        if console is not None:
+                            now = time.monotonic()
+                            if now - live_at >= 0.5:
+                                live_at = now
+                                await console.publish(key, "answer", live_answer)
+                usage = state.usage
             except LLMError as exc:
                 logger.exception("生成回复失败：%s", key)
                 notify = f"模型调用失败：{_brief_llm_error(exc)}"
@@ -3097,10 +3138,11 @@ class ChatHandler:
                 tool_name = call["function"]["name"]
                 arguments = call["function"]["arguments"]
                 logger.info("调用工具 %s：%s", tool_name, arguments[:200])
-                if progress is not None:
-                    progress.record(tool_name, arguments)
-                    if console is not None:
-                        await console.publish(key, "tool", progress.render())
+                progress.record(tool_name, arguments)
+                if console is not None:
+                    tool_label = progress.last_label
+                    if tool_label:
+                        await console.publish(key, "tool", tool_label)
                 if tool_name == SHOW_FILE_TOOL:
                     result = await self._show_file_for_text(
                         event, arguments, display_parts
@@ -3155,7 +3197,7 @@ class ChatHandler:
                 + _clip_text(reasoning_text, THINKING_STREAM_CHARS)
                 + f"\n[已思考(用时{elapsed}秒)]"
             )
-        if progress is not None:
+        if qq_progress:
             # 最终消息里给出完整调用链，不截断
             rendered = progress.render(limit=4000, max_items=40)
             if rendered:
