@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.18-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.19-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -164,7 +164,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.18-install.sh
+sudo bash cxbot-1.2.19-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：
@@ -220,13 +220,13 @@ Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPE
 | `quota.user_daily` / `quota.user_weekly` / `quota.user_monthly` | 用户与群额度，默认 100 / 400 / 1000 |
 | `quota.global_daily` / `quota.global_weekly` / `quota.global_monthly` | 全站额度，默认 625 / 3750 / 12500 |
 | `quota.tokens_per_credit` | 每多少 token 计 1 积分，再乘模型倍率，默认 1000 |
-| `quota.credits_per_mb` / `quota.credits_per_second` / `quota.credits_per_mb_network` | 文件、沙箱时长与流量计费，默认 10 / 100 / 1 |
+| `quota.credits_per_mb` / `quota.credits_per_second` / `quota.credits_per_mb_network` | 文件、沙箱时长与流量计费，默认 0.1 / 0.1 / 0.01 |
 | `sandbox.mode` / `sandbox.network` / `sandbox.cpu_percent` / `sandbox.memory_mb` | 沙箱模式、联网与资源限制 |
 | `workspace.quota_mb` / `workspace.admin_quota_mb` | 每会话文件空间 50MB，管理员 1024MB |
 | `attachment.max_count` | 附件数量上限，默认 4 |
 | `web.search_enabled` / `web.fetch_enabled` | 联网搜索与网页抓取开关，默认 false |
-| `web.search_credits` / `web.fetch_credits` | 每次成功搜索 / 抓取消耗积分，默认 300 / 200 |
-| `image_gen.enabled` / `image_gen.credits` / `image_gen.models` | 图片生成开关、基准积分与模型列表 |
+| `web.search_credits` / `web.fetch_credits` | 每次成功搜索 / 抓取消耗积分，默认 3 / 2 |
+| `image_gen.enabled` / `image_gen.credits` / `image_gen.models` | 图片生成开关、基准积分默认 20 与模型列表 |
 | `console.enabled` / `console.host` / `console.port` | 网页控制台设置 |
 | `auto_update.enabled` / `auto_update.schedule` | 自动更新开关与检查间隔 |
 

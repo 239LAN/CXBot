@@ -42,9 +42,9 @@ class QuotaManager:
         global_weekly: int = 3000000,
         global_monthly: int = 10000000,
         tokens_per_credit: int = 1000,
-        credits_per_mb: int = 10,
-        credits_per_second: int = 100,
-        credits_per_mb_network: int = 1,
+        credits_per_mb: float = 0.1,
+        credits_per_second: float = 0.1,
+        credits_per_mb_network: float = 0.01,
     ) -> None:
         self._path = path
         self._user_limits = {

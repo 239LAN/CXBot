@@ -238,9 +238,9 @@ class Config:
     quota_global_weekly: int
     quota_global_monthly: int
     quota_tokens_per_credit: int
-    quota_credits_per_mb: int
-    quota_credits_per_second: int
-    quota_credits_per_mb_network: int
+    quota_credits_per_mb: float
+    quota_credits_per_second: float
+    quota_credits_per_mb_network: float
     settings_file: Path
     reset_code_file: Path
     admin_file: Path
@@ -546,12 +546,14 @@ class Config:
             quota_tokens_per_credit=max(
                 1, _as_int(quota.get("tokens_per_credit"), 1000)
             ),
-            quota_credits_per_mb=max(0, _as_int(quota.get("credits_per_mb"), 10)),
+            quota_credits_per_mb=max(
+                0.0, _as_float(quota.get("credits_per_mb"), 0.1)
+            ),
             quota_credits_per_second=max(
-                0, _as_int(quota.get("credits_per_second"), 100)
+                0.0, _as_float(quota.get("credits_per_second"), 0.1)
             ),
             quota_credits_per_mb_network=max(
-                0, _as_int(quota.get("credits_per_mb_network"), 1)
+                0.0, _as_float(quota.get("credits_per_mb_network"), 0.01)
             ),
             settings_file=_path(files.get("settings_file"), DATA_DIR / "settings.json"),
             reset_code_file=_path(
@@ -607,7 +609,7 @@ class Config:
             image_gen_models=image_gen_models,
             image_gen_sizes=sizes,
             image_gen_timeout=max(10.0, _as_float(image_gen.get("timeout"), 180.0)),
-            image_gen_credits=max(0, _as_int(image_gen.get("credits"), 10000)),
+            image_gen_credits=max(0, _as_int(image_gen.get("credits"), 20)),
             image_gen_max_bytes=max(
                 1024 * 1024, _as_int(image_gen.get("max_mb"), 20) * 1024 * 1024
             ),
@@ -625,8 +627,8 @@ class Config:
             web_search_base_url=web_base_url,
             web_search_api_key=web_search_api_key,
             web_search_count=max(1, min(20, _as_int(web.get("search_count"), 5))),
-            web_search_credits=max(0, _as_int(web.get("search_credits"), 300)),
-            web_fetch_credits=max(0, _as_int(web.get("fetch_credits"), 200)),
+            web_search_credits=max(0, _as_int(web.get("search_credits"), 3)),
+            web_fetch_credits=max(0, _as_int(web.get("fetch_credits"), 2)),
             web_search_max_chars=max(300, _as_int(web.get("search_max_chars"), 4000)),
             web_fetch_max_chars=max(300, _as_int(web.get("fetch_max_chars"), 6000)),
             web_tool_timeout=max(5.0, _as_float(web.get("timeout"), 20.0)),

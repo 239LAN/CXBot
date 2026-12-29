@@ -98,9 +98,9 @@ quota:
   global_weekly: 3750
   global_monthly: 12500
   tokens_per_credit: 1000
-  credits_per_mb: 10
-  credits_per_second: 100
-  credits_per_mb_network: 1
+  credits_per_mb: 0.1
+  credits_per_second: 0.1
+  credits_per_mb_network: 0.01
 
 # 数据文件路径
 files:
@@ -154,7 +154,7 @@ image_gen:
   base_url: ""
   api_key_env: IMAGE_GEN_API_KEY
   timeout: 180
-  credits: 10000
+  credits: 20
   max_mb: 20
   sizes:
     - 1024x1024
@@ -190,8 +190,8 @@ web:
   base_url: https://api.deepseek.com
   api_key_env: WEB_SEARCH_API_KEY
   search_count: 5
-  search_credits: 300
-  fetch_credits: 200
+  search_credits: 3
+  fetch_credits: 2
   search_max_chars: 4000
   fetch_max_chars: 6000
   timeout: 20
