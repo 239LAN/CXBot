@@ -304,6 +304,55 @@
     padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px;
   }
   #logoutBtn:hover { color: var(--text); }
+  .msg.out .bubble.rich {
+    background: transparent; padding: 0; color: var(--text);
+  }
+  .block + .block { margin-top: 6px; }
+  .block.text {
+    background: #fff; border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; white-space: pre-wrap; word-break: break-word;
+    color: var(--text); font-size: 14px;
+  }
+  details.think {
+    border: 1px solid var(--line); background: var(--panel-2);
+    border-radius: 8px; padding: 6px 10px;
+  }
+  details.think summary {
+    cursor: pointer; color: var(--muted); font-size: 12px;
+    list-style: none; user-select: none;
+  }
+  details.think summary::-webkit-details-marker { display: none; }
+  details.think summary::before { content: "▸ "; }
+  details.think[open] summary::before { content: "▾ "; }
+  details.think .think-body {
+    color: var(--muted); font-size: 12px; white-space: pre-wrap;
+    word-break: break-word; margin-top: 4px; padding-left: 10px;
+    border-left: 2px solid var(--line); max-height: 320px; overflow: auto;
+  }
+  .tool-card {
+    border: 1px solid var(--line); background: var(--panel-2);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px;
+  }
+  .tool-card .tool-head { display: flex; align-items: center; gap: 6px; }
+  .tool-card .tool-icon {
+    width: 18px; height: 18px; border-radius: 5px; background: #e0e7ff;
+    color: #3730a3; font-size: 11px; display: inline-flex;
+    align-items: center; justify-content: center;
+  }
+  .tool-card .tool-name { font-weight: 600; color: #1f2329; }
+  .tool-card .tool-state { margin-left: auto; font-size: 11px; }
+  .tool-card .tool-state.ok { color: #14805e; }
+  .tool-card .tool-state.err { color: #b42318; }
+  .tool-card pre {
+    margin: 5px 0 0; padding: 6px 8px; border-radius: 6px; background: #fff;
+    border: 1px solid var(--line); color: #374151;
+    font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 160px; overflow: auto;
+  }
+  .tool-card details summary {
+    cursor: pointer; color: var(--muted); font-size: 11px; margin-top: 5px;
+  }
 </style>
 </head>
 <body>
@@ -525,6 +574,101 @@ function updateHeader() {
   $('mediaBtn').disabled = !currentKey;
 }
 
+const TOOL_NAMES = {
+  run_command: '执行命令',
+  show_file: '展示文件',
+  save_attachment: '保存附件',
+  view_image: '查看图片',
+  send_file: '发送文件',
+  web_search: '联网搜索',
+  web_fetch: '抓取网页',
+  generate_image: '生成图片',
+  bot_command: '执行指令',
+};
+
+const TOOL_ICONS = {
+  run_command: '>',
+  show_file: '文',
+  save_attachment: '存',
+  view_image: '图',
+  send_file: '发',
+  web_search: '搜',
+  web_fetch: '页',
+  generate_image: '画',
+  bot_command: '令',
+};
+
+function toolDisplayName(name) {
+  return TOOL_NAMES[name] || name || '未知工具';
+}
+
+function toolIcon(name) {
+  return TOOL_ICONS[name] || '工';
+}
+
+function renderToolCard(block) {
+  const card = document.createElement('div');
+  card.className = 'tool-card';
+  const head = document.createElement('div');
+  head.className = 'tool-head';
+  const icon = document.createElement('span');
+  icon.className = 'tool-icon';
+  icon.textContent = toolIcon(block.name);
+  const name = document.createElement('span');
+  name.className = 'tool-name';
+  name.textContent = toolDisplayName(block.name);
+  head.appendChild(icon);
+  head.appendChild(name);
+  const state = document.createElement('span');
+  const hasResult = block.result !== undefined || block.text !== undefined;
+  state.className = 'tool-state ' + (block.ok === false ? 'err' : 'ok');
+  state.textContent = hasResult ? (block.ok === false ? '失败' : '完成') : '调用中';
+  head.appendChild(state);
+  card.appendChild(head);
+  const args = String(block.arguments || '').trim();
+  if (args) {
+    const pre = document.createElement('pre');
+    pre.textContent = args;
+    card.appendChild(pre);
+  }
+  const result = block.result !== undefined ? block.result : block.text;
+  if (result) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = '查看结果';
+    const pre = document.createElement('pre');
+    pre.textContent = result;
+    details.appendChild(summary);
+    details.appendChild(pre);
+    card.appendChild(details);
+  }
+  return card;
+}
+
+function renderBlocks(bubble, blocks) {
+  for (const block of blocks) {
+    if (block.type === 'thinking') {
+      const details = document.createElement('details');
+      details.className = 'think';
+      const summary = document.createElement('summary');
+      summary.textContent = '思考过程';
+      const body = document.createElement('div');
+      body.className = 'think-body';
+      body.textContent = block.text || '';
+      details.appendChild(summary);
+      details.appendChild(body);
+      bubble.appendChild(details);
+    } else if (block.type === 'tool_call' || block.type === 'tool_result') {
+      bubble.appendChild(renderToolCard(block));
+    } else {
+      const text = document.createElement('div');
+      text.className = 'block text';
+      text.textContent = block.text || '';
+      bubble.appendChild(text);
+    }
+  }
+}
+
 function renderMessages(messages) {
   const box = $('messages');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -545,8 +689,14 @@ function renderMessages(messages) {
       : msg.sender === 'operator' ? '人工' : 'AI';
     who.textContent = `${sender} ${fmtTime(msg.ts)}`;
     const bubble = document.createElement('div');
-    bubble.className = 'bubble';
-    bubble.textContent = msg.text || '';
+    const blocks = Array.isArray(msg.blocks) ? msg.blocks.filter((b) => b && b.type) : [];
+    if (msg.dir === 'out' && blocks.length) {
+      bubble.className = 'bubble rich';
+      renderBlocks(bubble, blocks);
+    } else {
+      bubble.className = 'bubble';
+      bubble.textContent = msg.text || '';
+    }
     wrap.appendChild(who);
     wrap.appendChild(bubble);
     box.appendChild(wrap);

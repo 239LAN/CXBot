@@ -816,6 +816,10 @@ class ContextStore:
             )
         )
 
+    def load_display(self, key: str, *, max_tokens: int | None = None) -> list[dict]:
+        """控制台展示用上下文：按预算裁剪，不做请求整理与当前输入标记。"""
+        return _trim(self.load_full(key), max_tokens=max_tokens)
+
     def token_usage(self, key: str) -> int:
         """服务端已存上下文的估算 token 数。"""
         with self._lock:

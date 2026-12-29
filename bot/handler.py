@@ -618,9 +618,10 @@ class ChatHandler:
         if row_id:
             self._contexts.update_assistant(row_id, text, reasoning=reasoning)
         elif text:
-            self._contexts.append(
-                key, task_id, {"role": "assistant", "content": text}
-            )
+            message: dict = {"role": "assistant", "content": text}
+            if reasoning:
+                message["reasoning_content"] = reasoning
+            self._contexts.append(key, task_id, message)
 
     def _append_turn_message(
         self,
@@ -2322,10 +2323,14 @@ class ChatHandler:
                     reasoning=reasoning_text or None,
                 )
             else:
+                final_message: dict = {
+                    "role": "assistant",
+                    "content": final_text,
+                }
+                if reasoning_text:
+                    final_message["reasoning_content"] = reasoning_text
                 self._contexts.append(
-                    event.context_key,
-                    task_id,
-                    {"role": "assistant", "content": final_text},
+                    event.context_key, task_id, final_message
                 )
             self._contexts.finish_task(
                 task_id,
@@ -3034,9 +3039,11 @@ class ChatHandler:
             answer = ""
 
             async def on_reasoning(chunk: str) -> None:
-                nonlocal console_thinking, live_at
+                nonlocal console_thinking, live_at, reasoning_text
                 if len(console_thinking) < 20000:
                     console_thinking += chunk
+                if len(reasoning_text) < 20000:
+                    reasoning_text += chunk
                 if console is None:
                     return
                 now = time.monotonic()

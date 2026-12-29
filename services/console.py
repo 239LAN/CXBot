@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from aiohttp import web
 
 from bot.api import QQBotAPI, QQBotAPIError
 from bot.events import MessageEvent, split_text
+from services.context import CURRENT_INPUT_MARK
 from services.continuation import ContinuationStore
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,8 @@ COOKIE_NAME = "cxbot_console"
 DIRECT_UPLOAD_MAX_BYTES = 5 * 1024 * 1024  # 群聊富媒体与单聊直传上限
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 CONTINUE_HINT = "\n\n……\n\n发送[/继续]继续"
+# 用户消息首行的内部标记：[时间 | 用户 ID | 任务 ID]
+_USER_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: \|[^\]]*)?\]$")
 
 
 def _as_int(value: object, default: int = 0) -> int:
@@ -608,7 +612,11 @@ class ManualConsole:
             except Exception:
                 logger.debug("读取上下文设置失败：%s", key, exc_info=True)
         try:
-            messages = self._contexts.load(key, max_tokens=limit)
+            loader = getattr(self._contexts, "load_display", None)
+            if loader is not None:
+                messages = loader(key, max_tokens=limit)
+            else:
+                messages = self._contexts.load(key, max_tokens=limit)
         except Exception:
             logger.debug("读取服务端上下文失败：%s", key, exc_info=True)
             return None
@@ -617,9 +625,50 @@ class ManualConsole:
         return self._render_context_messages(messages)
 
     @staticmethod
+    def _clean_user_text(text: str) -> str:
+        """去掉用户消息的内部标记，只保留用户输入的内容。"""
+        lines = str(text or "").splitlines()
+        while lines and (
+            not lines[0].strip() or lines[0].strip() == CURRENT_INPUT_MARK
+        ):
+            lines.pop(0)
+        if lines and _USER_PREFIX_RE.match(lines[0].strip()):
+            lines.pop(0)
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        return "\n".join(lines).strip()
+
+    @staticmethod
+    def _tool_result_ok(text: str) -> bool:
+        stripped = str(text or "").strip()
+        first = stripped.splitlines()[0] if stripped else ""
+        if first.startswith("退出码："):
+            return first == "退出码：0"
+        return not first.startswith(
+            ("工具执行失败", "工具执行异常", "工具参数错误", "工具参数不是有效 JSON")
+        )
+
+    @staticmethod
+    def _tool_call_block(call: dict) -> dict | None:
+        function = call.get("function")
+        if not isinstance(function, dict):
+            return None
+        name = str(function.get("name") or "").strip() or "未知工具"
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {}, ensure_ascii=False)
+        return {
+            "type": "tool_call",
+            "id": str(call.get("id") or ""),
+            "name": name,
+            "arguments": arguments,
+        }
+
+    @staticmethod
     def _render_context_messages(messages: list[dict]) -> list[dict]:
-        """把服务端上下文渲染成网页消息格式（含完整工具调用链）。"""
+        """把服务端上下文渲染成网页消息格式，按块保留思考、工具调用与结果。"""
         rendered: list[dict] = []
+        call_blocks: dict[str, dict] = {}
         for item in messages:
             role = str(item.get("role") or "")
             ts = float(item.get("ts") or 0)
@@ -633,11 +682,14 @@ class ManualConsole:
                 )
             text = str(content or "")
             if role == "user":
+                cleaned = ManualConsole._clean_user_text(text)
+                blocks = [{"type": "text", "text": cleaned}] if cleaned else []
                 rendered.append(
                     {
                         "dir": "in",
                         "sender": "user",
-                        "text": text or "（空消息）",
+                        "text": cleaned or "空消息",
+                        "blocks": blocks,
                         "ts": ts,
                         "user": "",
                         "task": task,
@@ -645,22 +697,35 @@ class ManualConsole:
                 )
                 continue
             if role == "assistant":
-                parts: list[str] = []
-                if text:
-                    parts.append(text)
+                blocks: list[dict] = []
+                reasoning = str(item.get("reasoning_content") or "").strip()
+                if reasoning:
+                    blocks.append({"type": "thinking", "text": reasoning})
+                if text.strip():
+                    blocks.append({"type": "text", "text": text})
                 for call in item.get("tool_calls") or []:
                     if not isinstance(call, dict):
                         continue
-                    function = call.get("function") or {}
-                    parts.append(
-                        f"[工具调用 {function.get('name') or '未知'}] "
-                        f"{str(function.get('arguments') or '')[:500]}"
-                    )
+                    block = ManualConsole._tool_call_block(call)
+                    if block is None:
+                        continue
+                    blocks.append(block)
+                    if block["id"]:
+                        call_blocks[block["id"]] = block
+                summary_parts: list[str] = []
+                for block in blocks:
+                    if block["type"] == "text":
+                        summary_parts.append(block["text"])
+                    elif block["type"] == "tool_call":
+                        summary_parts.append("调用工具 " + block["name"])
+                if not blocks:
+                    blocks.append({"type": "text", "text": "空回复"})
                 rendered.append(
                     {
                         "dir": "out",
                         "sender": "ai",
-                        "text": "\n".join(parts) or "（空回复）",
+                        "text": "\n".join(summary_parts) or "空回复",
+                        "blocks": blocks,
                         "ts": ts,
                         "user": "bot",
                         "task": task,
@@ -668,11 +733,26 @@ class ManualConsole:
                 )
                 continue
             if role == "tool":
+                call_id = str(item.get("tool_call_id") or "")
+                block = call_blocks.get(call_id)
+                if block is not None:
+                    block["result"] = text
+                    block["ok"] = ManualConsole._tool_result_ok(text)
+                    continue
                 rendered.append(
                     {
                         "dir": "out",
                         "sender": "ai",
-                        "text": f"[工具结果 {item.get('tool_call_id') or ''}]\n{text[:2000]}",
+                        "text": text[:200],
+                        "blocks": [
+                            {
+                                "type": "tool_result",
+                                "id": call_id,
+                                "name": str(item.get("name") or ""),
+                                "text": text,
+                                "ok": ManualConsole._tool_result_ok(text),
+                            }
+                        ],
                         "ts": ts,
                         "user": "bot",
                         "task": task,
