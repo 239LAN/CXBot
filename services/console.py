@@ -82,7 +82,7 @@ class ManualConsole:
     ) -> None:
         self._api = api
         self._path = Path(path)
-        # 会话消息以服务端上下文为准（ContextStore），这里只做展示裁剪
+        # 会话消息以服务端上下文为准，这里只做展示裁剪
         self._contexts = contexts
         self._context_limit = context_limit
         self._history = max(20, history)
@@ -845,7 +845,7 @@ class ManualConsole:
         finally:
             self._ws.discard(ws)
             if not self._ws:
-                # 关闭网页（无其他在线终端）时停止接管，恢复 AI 自动回复
+                # 无其他在线终端且关闭网页时停止接管，恢复 AI 自动回复
                 await self.release_all()
         return ws
 

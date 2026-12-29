@@ -172,7 +172,7 @@ def split_text(text: str, limit: int, max_chunks: int = 5) -> list[str]:
 
 
 def _forward_of(data: dict) -> list[dict]:
-    """合并转发消息：宽松识别后取出逐条内容，不是转发就返回空列表。"""
+    """合并转发消息：宽容识别后取出逐条内容，非转发消息返回空列表。"""
     if not is_forward_event(data):
         return []
     return parse_forward_items(data)
@@ -194,7 +194,7 @@ def parse_message_event(event_type: str, data: dict) -> MessageEvent | None:
         forward = _forward_of(data)
         if not content and not attachments and not forward:
             return None
-        # 只有 @机器人 消息事件才算被 @；全部消息模式下内容里 @ 了别的成员不能算
+        # 仅 @机器人 消息事件视为被 @，全部消息模式下的其他 @ 不计入
         mentioned = event_type == "GROUP_AT_MESSAGE_CREATE"
         return MessageEvent(
             kind="group",

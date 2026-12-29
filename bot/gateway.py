@@ -19,7 +19,7 @@ from config import Config
 logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[MessageEvent], Awaitable[None]]
-# 群系统事件回调：(事件名, 事件体, 事件ID)
+# 群系统事件回调，参数为事件名、事件体与事件 ID
 RawEventHandler = Callable[[str, dict, str], Awaitable[None]]
 
 # Gateway OpCode

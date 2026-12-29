@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 MB = 1024 * 1024
 MAX_READ_BYTES = 64 * 1024
-# 真正超长的工具结果由上下文层溢出到工作空间文件（只留摘要），这里只做兜底
+# 超长工具结果由上下文层溢出到工作空间文件并只保留摘要，这里只做兜底
 MAX_TOOL_RESULT_CHARS = 200_000
 MAX_SEND_FILE_BYTES = 200 * MB  # QQ 富媒体文件硬上限
 MEMORY_FILE = "MEMORY.md"  # 默认记忆文件（会话空间根目录）
@@ -467,7 +467,7 @@ class WorkspaceTools:
         self._touch(root, target)
 
         if start_line is None and end_line is None:
-            # 只读取上限附近的内容，避免一次性把大文件（最大 200MB）读进内存
+            # 只读取上限附近的内容，避免把最大 200MB 的文件整体读进内存
             with target.open("rb") as handle:
                 raw = handle.read(MAX_READ_BYTES + 4)
             truncated = len(raw) > MAX_READ_BYTES

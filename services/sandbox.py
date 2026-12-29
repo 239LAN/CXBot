@@ -169,7 +169,7 @@ class CommandSandbox:
                 "沙箱不可用：bubblewrap 无法创建命名空间，请检查内核配置或改用 SANDBOX_MODE=plain"
             )
         if os.name == "posix" and not use_bwrap and self._mode != "plain":
-            # 不再静默降级为无文件隔离的 shell，避免命令读取 .env、data 等宿主文件
+            # 无文件隔离的 shell 可读取 .env 与 data 等宿主文件，降级路径直接拒绝
             return SandboxResult(
                 "沙箱不可用：未启用 bubblewrap，已禁用命令执行。"
                 "请安装 bubblewrap，或显式设置 SANDBOX_MODE=plain（不推荐）。"
@@ -454,7 +454,7 @@ class CommandSandbox:
         except OSError:
             content = b""
         # systemd-resolved 的 127.0.0.53 stub 在部分容器内不可用，
-        # 存在真实上游配置时优先使用（通常是运营商/公共 DNS）。
+        # 存在上游 DNS 配置时优先使用，通常为运营商或公共 DNS
         upstream = Path("/run/systemd/resolve/resolv.conf")
         if upstream.is_file():
             try:
@@ -493,7 +493,7 @@ class CommandSandbox:
         except OSError:
             logger.warning("沙箱 DNS 配置写入失败", exc_info=True)
             return args, None
-        # 挂到软链接的真实目标路径，避免 open("/etc/resolv.conf") 跟随悬空软链接
+        # 挂载到软链接的真实目标路径，避免打开 resolv.conf 时跟随悬空软链接
         args += ["--ro-bind", str(resolv_file), str(target)]
         return args, resolv_file
 
@@ -530,7 +530,7 @@ class CommandSandbox:
                     resource.RLIMIT_FSIZE, (FILE_SIZE_LIMIT, FILE_SIZE_LIMIT)
                 )
                 resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
-                # 防止 fork 炸弹耗尽宿主机进程/内存（systemd-run 不可用时没有 TasksMax）
+                # 防止 fork 炸弹耗尽宿主机进程与内存，systemd-run 不可用时没有 TasksMax
                 resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             except (ValueError, OSError):

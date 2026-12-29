@@ -451,7 +451,7 @@ def ensure_config(directory: Path | str, name: str = "config.yml") -> bool:
     return False
 
 
-# 版本迁移步骤：输入旧版本文档，返回新版本文档（版本号由 ensure_config 写入）
+# 版本迁移步骤：输入旧版本文档，返回新版本文档，版本号由 ensure_config 写入
 MIGRATIONS: dict[int, object] = {}
 
 

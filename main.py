@@ -52,8 +52,8 @@ async def run(config: Config) -> None:
             ),
             cleanup_days=config.workspace_cleanup_days,
         )
-        # 上下文存 SQLite（data/cxbot.db）；超长工具结果的溢出文件放在
-        # 对应工作空间的 .cxbot-context/ 里，模型用 run_command 就能读到全文
+        # 上下文存 SQLite，默认路径 data/cxbot.db；超长工具结果溢出到
+        # 对应工作空间的 .cxbot-context/ 目录，模型可通过 run_command 读取全文
         contexts = ContextStore(
             config.context_dir,
             db_path=config.context_db,

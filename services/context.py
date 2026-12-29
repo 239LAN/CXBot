@@ -353,7 +353,7 @@ class ContextStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._store_tokens = max(1024, int(store_tokens or STORE_MAX_TOKENS))
         self._blob_root = blob_root
-        # blob_quota(key, quota_bytes) 返回工作空间剩余字节，写溢出文件前先用它核对配额
+        # blob_quota 返回工作空间剩余字节，写溢出文件前先核对配额
         self._blob_quota = blob_quota
         self._spill_chars = max(1000, int(spill_chars or SPILL_CHARS))
         self._lock = threading.RLock()
@@ -844,7 +844,7 @@ class ContextStore:
                 (key, msg_id),
             ).fetchone()
             if row is None:
-                # 引用的是对方发来的消息时同样按消息 ID 找（限本会话，避免串会话）
+                # 引用消息按消息 ID 查找，范围限本会话
                 row = self._conn.execute(
                     "SELECT task_id, role, content, ts FROM messages"
                     " WHERE key = ? AND msg_id = ? ORDER BY id DESC LIMIT 1",
@@ -1011,7 +1011,7 @@ class ContextStore:
             )
         self._delete_blobs(key, blobs)
 
-    # ---------- 迁移 v1.1.27（JSON 文件） ----------
+    # ---------- 迁移 v1.1.27 JSON 存储 ----------
 
     def _migrate_legacy(self) -> None:
         with self._lock:

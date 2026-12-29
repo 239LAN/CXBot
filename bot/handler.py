@@ -67,8 +67,10 @@ logger = logging.getLogger(__name__)
 SHOW_FILE_TOOL = "show_file"
 SHOW_FILE_DONE = "已把文件内容直接展示给用户，请不要重复粘贴这段内容。"
 VIEW_IMAGE_TOOL = "view_image"
-ATTACHMENT_DOWNLOAD_TIMEOUT = 20.0
-MAX_ATTACHMENT_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 保存附件时完整下载，超过才报错
+ATTACHMENT_DOWNLOAD_TIMEOUT = 300.0
+ATTACHMENT_READ_TIMEOUT = 60.0
+ATTACHMENT_CHUNK_BYTES = 64 * 1024
+MAX_ATTACHMENT_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 RESET_COMMANDS = {"/reset", "/clear", "重置上下文", "清空上下文"}
 CANCEL_COMMANDS = {"/cancel", "/c", "/stop"}
@@ -102,7 +104,7 @@ STREAM_FLUSH_INTERVAL = 0.6  # 秒，避免每来一个 token 都调一次接口
 STREAM_MAX_SECONDS = 240.0  # 单条流式消息的更新时限，超时后改用普通消息续发
 STREAM_MAX_CHARS = 2000
 STREAM_SAFE_CHARS = 1900  # 给 QQ 端与 Markdown 围栏留安全余量
-# 流式消息首帧固定发送零宽空格：QQ 要求已下发内容前缀不可修改（40111001），
+# 流式消息首帧固定发送零宽空格：QQ 要求已下发内容前缀不可修改，错误码 40111001，
 # 后续所有分片都必须是「STREAM_PREFIX + 已累积正文」的严格追加。
 STREAM_PREFIX = "\u200b"
 MAX_TOOL_ROUNDS = 8
@@ -176,7 +178,7 @@ class RunState:
     task: asyncio.Task | None = None
     streaming: bool = False
     partial: str = ""
-    task_id: str = ""  # 本次任务 ID（用户输入、模型输出、/继续 都挂在这个任务下）
+    task_id: str = ""  # 任务 ID，用户输入、模型输出与 /继续 内容都归属该任务
     assistant_row: int = 0  # 正在写的助手消息行号（取消时把未发出的内容补写进去）
     answer: str = ""  # 已实际下发的回复正文
     generated: str = ""  # 已生成的完整正文（含未发出的部分）
@@ -410,7 +412,7 @@ BOT_COMMAND_SCHEMA = {
     },
 }
 
-# 模型可代发的指令（首个词），其余指令一律不开放给模型
+# 模型可代发的指令按首个词匹配，其余指令不开放
 MODEL_COMMANDS = {
     "/progress",
     "/过程",
@@ -832,7 +834,7 @@ class ChatHandler:
             logger.info("会话处于人工接管，跳过 AI 回复：%s", key)
             return
 
-        # 统一附件数上限：超限整条拒收（不处理本条正文，已暂存附件一并清空）
+        # 统一附件数上限：超限整条拒收，本条正文不处理，已暂存附件一并清空
         if await self._reject_oversized_attachments(event, key):
             return
 
@@ -899,7 +901,7 @@ class ChatHandler:
             notes.append(
                 format_forward_block(event.forward_items, sender=event.user_openid)
             )
-        # 新任务：分配任务 ID，用户输入（时间 / 用户 / 任务 / 引用说明）立刻入库
+        # 新任务：分配任务 ID，用户输入连同时间、用户、任务 ID 与引用说明立刻入库
         task_id = self._contexts.new_task(
             key,
             prompt_text,
@@ -909,7 +911,7 @@ class ChatHandler:
         )
         if state is not None:
             state.task_id = task_id
-        # 生成一律以服务端存储为准（已包含本次用户输入）
+        # 生成一律以服务端存储为准，其中已包含当前用户输入
         messages = self._contexts.load(key, max_tokens=context_limit)
 
         thinking = await self._preferences.get(key, "thinking")
@@ -1139,7 +1141,7 @@ class ChatHandler:
             return
 
         try:
-            # 优先使用 event_id 走被动消息（响应事件），无事件 ID 时退回普通发送
+            # 有 event_id 时走被动消息，无事件 ID 时退回普通发送
             # 欢迎语是整段成品文案，不要像普通回复那样再补一个换行开头
             await self._api.send_group_message(
                 group_openid,
@@ -1344,8 +1346,11 @@ class ChatHandler:
             logger.warning("附件下载地址不合法或指向内网，已跳过：%s", url)
             return None
         try:
-            timeout = aiohttp.ClientTimeout(total=ATTACHMENT_DOWNLOAD_TIMEOUT)
-            # QQ 富媒体 CDN 对默认 UA 偶发 403，带上浏览器 UA 更稳
+            timeout = aiohttp.ClientTimeout(
+                total=ATTACHMENT_DOWNLOAD_TIMEOUT,
+                sock_read=ATTACHMENT_READ_TIMEOUT,
+            )
+            # QQ 富媒体 CDN 拒绝默认 UA，请求头使用浏览器标识
             headers = {"User-Agent": "Mozilla/5.0 (compatible; CXBot/1.0)"}
             async with self._api.session.get(
                 url, timeout=timeout, headers=headers
@@ -1353,15 +1358,20 @@ class ChatHandler:
                 if resp.status != 200:
                     logger.warning("附件下载失败 HTTP %s：%s", resp.status, url)
                     return None
-                data = await resp.content.read(max_bytes + 1)
                 content_type = resp.headers.get("Content-Type", "")
+                body = bytearray()
+                async for chunk in resp.content.iter_chunked(
+                    ATTACHMENT_CHUNK_BYTES
+                ):
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        logger.warning("附件超过大小上限，已跳过：%s", url)
+                        return None
+                data = bytes(body)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             logger.warning("附件下载异常：%s", url, exc_info=True)
             return None
 
-        if len(data) > max_bytes:
-            logger.warning("附件超过大小上限，已跳过：%s", url)
-            return None
         return data, content_type
 
     async def _load_voices(
@@ -1429,7 +1439,7 @@ class ChatHandler:
         """只发文件/图片时先提示上传成功，内容暂存到下一次提示词。"""
         count = len(event.file_attachments)
         limit = self._config.attachment_max_count
-        # 附件内容不再自动读取：只把清单交给模型，由模型自己下载后再看
+        # 附件内容只向模型提供清单，由模型调用 save_attachment 下载后查看
         voice_texts, _ = await self._load_voices(event)
         total = self._add_pending_uploads(
             key,
@@ -1474,7 +1484,7 @@ class ChatHandler:
         pending.voice_texts = (
             pending.voice_texts + voice_texts
         )[-self._config.voice_max_count :]
-        # 附件数量已在上层按 attachment_max_count 校验过（超限直接拒收），这里不再截断
+        # 附件数量已在上层按 attachment_max_count 校验，这里完整记录
         pending.attachments = pending.attachments + attachments
         pending.updated_at = time.monotonic()
         self._pending_uploads[key] = pending
@@ -1537,7 +1547,7 @@ class ChatHandler:
         voice_texts = (pending.voice_texts + voice_texts)[
             -self._config.voice_max_count :
         ]
-        # 数量上限已在收消息时校验（超限拒收），这里完整合并，不做静默截断
+        # 数量上限在收消息时校验，这里完整合并
         event.attachments = pending.attachments + event.attachments
         return voice_texts
 
@@ -1766,7 +1776,7 @@ class ChatHandler:
                         return
                     current = 0
                 else:
-                    # 先分配 index：请求失败也不会复用同一个序号（40111002）
+                    # 先分配 index，请求失败也不复用同一序号，错误码 40111002
                     current = index
                     index += 1
                 kwargs = {
@@ -1902,7 +1912,7 @@ class ChatHandler:
             if stream_broken:
                 return
             if started and time.monotonic() - stream_started_at > STREAM_MAX_SECONDS:
-                # 超过单条流式消息的更新时限（QQ 40034020）后结束当前消息
+                # 超过单条流式消息更新时限后结束当前消息，QQ 错误码 40034020
                 closed = await rotate_stream()
                 if closed:
                     # 懒创建：等有新内容时再开新的流式消息
@@ -1985,7 +1995,7 @@ class ChatHandler:
                 return
             await flush(force=True)
 
-        # 不预先创建空流式消息：等出现实际内容（正文/思考/过程）时再懒创建，
+        # 不预先创建空流式消息，出现正文、思考或过程内容时再创建，
         # 否则模型长时间思考或任务被取消时会在 QQ 留下一条空消息。
         await publish_live("thinking", "AI 正在思考…", True, new=True)
 
@@ -2111,7 +2121,7 @@ class ChatHandler:
             tool_message = self._assistant_tool_message(round_text, state)
             working.append(tool_message)
             if task_id:
-                # 本轮助手消息（正文 + 工具调用 + 思考）立刻入库，失败或取消也不丢
+                # 本轮助手消息含正文、工具调用与思考，立刻入库，失败或取消也不丢失
                 if not assistant_row:
                     assistant_row = self._contexts.open_assistant(
                         event.context_key, task_id
@@ -2195,7 +2205,7 @@ class ChatHandler:
                     )
                 )
             if image_sink:
-                # view_image 看到的图片随下一轮请求一起发给模型（图片本身不写库）
+                # view_image 读取的图片随下一轮请求发给模型，图片本身不写库
                 parts: list[dict] = []
                 for image_path, data_url in image_sink:
                     parts.append(
@@ -2230,7 +2240,7 @@ class ChatHandler:
             if answer and not answer.endswith(("……", "。", "！", "？", "!", "?")):
                 append_body("……", STREAM_SAFE_CHARS)
         if markdown_enabled and body:
-            # 补齐末尾未闭合的围栏代码块（只追加，不改动已发内容）
+            # 补齐末尾未闭合的围栏代码块，只追加，不改动已发内容
             closing = close_fences(body)[len(body):]
             append_body(closing, STREAM_SAFE_CHARS)
 
@@ -2298,7 +2308,7 @@ class ChatHandler:
         if run_state is not None:
             run_state.answer = sent_answer_text()
 
-        # 本轮最终正文入库（工具链与中间正文在发生时已逐条写库）；
+        # 本轮最终正文入库，工具链与中间正文在发生时已逐条写库；
         # 被截断、没继续完的内容照存，避免模型丢上下文
         stored_answer = generated_all or full_answer or answer
         if run_state is not None:
@@ -2453,7 +2463,7 @@ class ChatHandler:
                 f"指令执行失败：{command} 不能由 AI 代为执行，"
                 "需要用户自己发送，或改用其他办法完成。"
             )
-        # 群@消息不保证带 member_role，改设置前补查一次群成员角色（与用户侧一致）
+        # 群@消息不保证携带 member_role，改设置前补查群成员角色，与用户侧一致
         if (
             event.kind == "group"
             and not event.group_role
@@ -3171,7 +3181,7 @@ class ChatHandler:
                     )
                 )
             if image_sink:
-                # view_image 看到的图片随下一轮请求交给模型（图片本身不写库）
+                # view_image 读取的图片随下一轮请求交给模型，图片本身不写库
                 parts: list[dict] = []
                 for image_path, data_url in image_sink:
                     parts.append(
@@ -3206,7 +3216,7 @@ class ChatHandler:
         reply_text = "\n\n".join(
             part for part in ("\n\n".join(notice_parts), answer) if part
         )
-        # 最终正文入库并收尾任务（工具链在调用时已逐条写库）
+        # 最终正文入库并收尾任务，工具链在调用时已逐条写库
         self._save_assistant_text(
             key, task_id, answer, reasoning=reasoning_text or None
         )

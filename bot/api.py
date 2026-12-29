@@ -188,7 +188,7 @@ class QQBotAPI:
             payload["msg_id"] = msg_id
             payload["msg_seq"] = msg_seq
         elif event_id:
-            # 被动消息（响应事件）：携带事件 ID，避免走主动消息限额
+            # 被动消息携带事件 ID，不计入主动消息限额
             payload["event_id"] = event_id
         return await self._request("POST", f"/v2/groups/{group_openid}/messages", payload)
 

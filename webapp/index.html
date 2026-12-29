@@ -310,7 +310,7 @@
 <aside id="sidebar">
   <div class="brand">
     <h1>CXBot 人工控制台</h1>
-    <p><span id="conn"></span>本机模式 · 接管后消息不再自动回复</p>
+    <p><span id="conn"></span>本机模式，接管后消息不再自动回复</p>
   </div>
   <div id="sessions"></div>
 </aside>
@@ -466,7 +466,7 @@ function renderSessions() {
     const preview = document.createElement('div');
     preview.className = 'preview';
     if (item.live) {
-      preview.textContent = '实时 · ' + livePreviewText(item.live);
+      preview.textContent = '实时 ' + livePreviewText(item.live);
     } else {
       preview.textContent = item.preview || '（无文本）';
     }
@@ -543,7 +543,7 @@ function renderMessages(messages) {
     who.className = 'who';
     const sender = msg.sender === 'user' ? (msg.user || '用户')
       : msg.sender === 'operator' ? '人工' : 'AI';
-    who.textContent = `${sender} · ${fmtTime(msg.ts)}`;
+    who.textContent = `${sender} ${fmtTime(msg.ts)}`;
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
     bubble.textContent = msg.text || '';
@@ -581,7 +581,7 @@ function renderLive() {
   wrap.className = 'msg live';
   const who = document.createElement('div');
   who.className = 'who';
-  who.textContent = 'AI · 实时';
+  who.textContent = 'AI 实时';
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
   for (const item of items) {
