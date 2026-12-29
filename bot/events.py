@@ -80,6 +80,8 @@ class MessageEvent:
     quote_msg_id: str = ""  # 用户引用的那条消息的 ID（拿不到为空）
     forward_items: list[dict] = field(default_factory=list)  # 合并转发里的逐条消息
     mentioned: bool = True  # 群消息是否因 @机器人 而来；群消息全部接收模式下普通消息为 False
+    synthetic: bool = False  # 控制台以用户身份构造的消息，不会覆盖原消息的被动回复状态
+    reply_seq_start: int = 1  # 被动回复起始 msg_seq，合成消息沿用原消息已用序号
 
     @property
     def context_key(self) -> str:

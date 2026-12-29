@@ -60,6 +60,7 @@ from services.preferences import PreferenceStore
 from services.quota import QuotaManager
 from services.reset_codes import ResetCodeStore
 from services.netguard import WebError, _validate_url
+from services.tool_labels import describe_tool, result_ok
 from services.workspace import MEMORY_FILE, ToolError, WorkspaceTools
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ ATTACHMENT_DOWNLOAD_TIMEOUT = 300.0
 ATTACHMENT_READ_TIMEOUT = 60.0
 ATTACHMENT_CHUNK_BYTES = 64 * 1024
 MAX_ATTACHMENT_DOWNLOAD_BYTES = 100 * 1024 * 1024
+MAX_TOOL_LIVE_CHARS = 20000  # 命令输出在控制台实时显示的最大字符数
 
 RESET_COMMANDS = {"/reset", "/clear", "重置上下文", "清空上下文"}
 CANCEL_COMMANDS = {"/cancel", "/c", "/stop"}
@@ -254,43 +256,7 @@ class ProgressTracker:
     _last: ProgressItem | None = field(default=None, repr=False)
 
     def record(self, name: str, arguments: str) -> None:
-        path = _tool_arg(arguments, "path")
-        memory = _memory_label(name, arguments)
-        if memory:
-            item = ProgressItem(memory)
-        elif name == "show_file":
-            item = ProgressItem(f"展示文件{_short(path or '文件', 60)}")
-        elif name == "run_command":
-            # 模型写了理由就显示理由，没有才退回显示命令本身
-            reason = _tool_arg(arguments, "reason")
-            if reason:
-                item = ProgressItem(_short(reason, 80))
-            else:
-                item = ProgressItem(
-                    "执行" + _short(_tool_arg(arguments, "command") or "命令", 80)
-                )
-        elif name == BOT_COMMAND_TOOL:
-            item = ProgressItem(
-                "执行指令" + _short(_tool_arg(arguments, "command") or "指令", 60)
-            )
-        elif name == "save_attachment":
-            item = ProgressItem("保存附件")
-        elif name == "send_file":
-            item = ProgressItem(f"发送文件：{_short(path, 40)}")
-        elif name == IMAGE_TOOL_NAME:
-            prompt = _tool_arg(arguments, "prompt") or "图片"
-            item = ProgressItem(f"生成图片：{_short(prompt, 40)}")
-        elif name == VIEW_IMAGE_TOOL:
-            item = ProgressItem(f"查看图片{_short(path or '图片', 60)}")
-        elif name == SEARCH_TOOL:
-            query = _tool_arg(arguments, "query")
-            item = ProgressItem(f"搜索{_short(query or '内容', 60)}")
-        elif name == FETCH_TOOL:
-            url = _tool_arg(arguments, "url")
-            item = ProgressItem(f"抓取网页{_short(url or '', 60)}")
-        else:
-            # 未知工具统一用中文描述，不给用户看英文工具 id
-            item = ProgressItem("调用工具")
+        item = ProgressItem(describe_tool(name, arguments))
         self.items.append(item)
         self._last = item
 
@@ -611,16 +577,24 @@ class ChatHandler:
         *,
         row_id: int = 0,
         reasoning: str | None = None,
+        reasoning_seconds: float | None = None,
     ) -> None:
         """把助手正文写进任务：有行号就更新那一行，否则追加一条。"""
         if not task_id:
             return
         if row_id:
-            self._contexts.update_assistant(row_id, text, reasoning=reasoning)
+            self._contexts.update_assistant(
+                row_id,
+                text,
+                reasoning=reasoning,
+                reasoning_seconds=reasoning_seconds,
+            )
         elif text:
             message: dict = {"role": "assistant", "content": text}
             if reasoning:
                 message["reasoning_content"] = reasoning
+            if reasoning_seconds:
+                message["reasoning_seconds"] = reasoning_seconds
             self._contexts.append(key, task_id, message)
 
     def _append_turn_message(
@@ -941,7 +915,7 @@ class ChatHandler:
                         reasoning_effort,
                         task_id,
                         tools=c2c_tools,
-                        reply_seq={"next": 1, "reserve": 1},
+                        reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
                         unlimited=unlimited,
                         output_limit=output_limit,
                         context_tokens=context_limit,
@@ -982,7 +956,7 @@ class ChatHandler:
                     reasoning_effort,
                     task_id,
                     tools=c2c_tools,
-                    reply_seq={"next": 1, "reserve": 1},
+                    reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
                     unlimited=unlimited,
                     output_limit=output_limit,
                     context_tokens=context_limit,
@@ -1011,7 +985,7 @@ class ChatHandler:
                 reasoning_effort,
                 task_id,
                 tools=group_tools,
-                reply_seq={"next": 1, "reserve": 1},
+                reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
                 unlimited=unlimited,
                 output_limit=output_limit,
                 context_tokens=context_limit,
@@ -1253,7 +1227,7 @@ class ChatHandler:
                         reasoning_effort,
                         task_id,
                         tools=tools,
-                        reply_seq={"next": 1, "reserve": 1},
+                        reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
                         unlimited=unlimited,
                         output_limit=remaining,
                         context_tokens=context_limit,
@@ -1295,7 +1269,7 @@ class ChatHandler:
                     reasoning_effort,
                     task_id,
                     tools=tools,
-                    reply_seq={"next": 1, "reserve": 1},
+                    reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
                     unlimited=unlimited,
                     output_limit=remaining,
                     context_tokens=context_limit,
@@ -1323,7 +1297,7 @@ class ChatHandler:
                 reasoning_effort,
                 task_id,
                 tools=group_tools,
-                reply_seq={"next": 1, "reserve": 1},
+                reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
                 unlimited=unlimited,
                 output_limit=remaining,
                 context_tokens=context_limit,
@@ -1603,7 +1577,7 @@ class ChatHandler:
         image_sink: list[tuple[str, str]] = []  # view_image 产出的 (路径, data URL)
         limit = output_limit or self._default_output_tokens()
         tools = self._tool_schemas()
-        reply_seq = {"next": 2}  # 1 留给流式消息
+        reply_seq = {"next": max(1, event.reply_seq_start) + 1}  # 起始序号留给流式消息
         content_type = "markdown" if markdown_enabled else "text"
         system_suffix = "" if markdown_enabled else PLAIN_TEXT_SUFFIX
 
@@ -1640,6 +1614,7 @@ class ChatHandler:
         flush_lock = asyncio.Lock()  # 串行化整个 flush，避免并发换流/关闭
 
         reasoning_text = ""
+        reasoning_started_at = 0.0
         thinking_chars = 0
         thinking_header = False
         thinking_started_at = 0.0
@@ -1649,7 +1624,11 @@ class ChatHandler:
         live_lock = asyncio.Lock()
 
         async def publish_live(
-            kind: str, text: str, force: bool = False, new: bool = False
+            kind: str,
+            text: str,
+            force: bool = False,
+            new: bool = False,
+            extra: dict | None = None,
         ) -> None:
             nonlocal live_at
             if console is None:
@@ -1659,7 +1638,9 @@ class ChatHandler:
                 if not force and now - live_at < 0.5:
                     return
                 live_at = now
-            await console.publish(event.context_key, kind, text, new=new)
+            await console.publish(
+                event.context_key, kind, text, new=new, extra=extra
+            )
 
         def append_body(text: str, limit: int | None = None) -> None:
             """向流式正文追加内容，只追加不修改，超过安全上限后丢弃。"""
@@ -1691,6 +1672,12 @@ class ChatHandler:
                 if run_state is not None:
                     run_state.generated = generated_all
             self._contexts.update_assistant(assistant_row, generated_all)
+
+        def round_seconds() -> float | None:
+            """本轮思考耗时，未出现思考内容时返回 None。"""
+            if not reasoning_started_at:
+                return None
+            return max(1, int(round(time.monotonic() - reasoning_started_at)))
 
         def segment_delivered_len() -> int:
             """当前正文缓冲区中已送达的正文长度（不含思考/过程标记）。"""
@@ -1763,7 +1750,7 @@ class ChatHandler:
                 first = not started
                 if first:
                     if stream_count == 0:
-                        stream_seq = 1
+                        stream_seq = max(1, event.reply_seq_start)
                     elif reply_seq["next"] < MAX_C2C_PASSIVE_REPLIES:
                         # 预留最后一个被动回复序号，用于流式失败时补发剩余内容
                         stream_seq = reply_seq["next"]
@@ -1952,6 +1939,9 @@ class ChatHandler:
         async def on_reasoning(chunk: str) -> None:
             nonlocal reasoning_text, thinking_chars, thinking_header
             nonlocal thinking_started_at, in_thinking, console_thinking
+            nonlocal reasoning_started_at
+            if not reasoning_started_at:
+                reasoning_started_at = time.monotonic()
             if len(reasoning_text) < 4000:
                 reasoning_text += chunk
             if len(console_thinking) < 20000:
@@ -2133,6 +2123,7 @@ class ChatHandler:
                         assistant_row,
                         str(tool_message.get("content") or ""),
                         reasoning=state.reasoning_content or None,
+                        reasoning_seconds=round_seconds(),
                         tool_calls=state.tool_calls,
                     )
                 else:
@@ -2140,6 +2131,7 @@ class ChatHandler:
                         assistant_row,
                         str(tool_message.get("content") or ""),
                         reasoning=state.reasoning_content or None,
+                        reasoning_seconds=round_seconds(),
                         tool_calls=state.tool_calls,
                     )
                 assistant_row = 0  # 工具链结束后正文另起一条助手消息
@@ -2170,12 +2162,54 @@ class ChatHandler:
                 logger.info("调用工具 %s：%s", tool_name, arguments[:200])
                 progress.record(tool_name, arguments)
                 label = progress.last_label
+                tool_row = 0
+                if task_id:
+                    tool_row = self._contexts.open_tool(
+                        event.context_key, task_id, tool_call_id, tool_name
+                    )
                 if label:
-                    await publish_live("tool", label, True)
+                    await publish_live(
+                        "tool",
+                        label,
+                        True,
+                        extra={
+                            "id": tool_call_id,
+                            "name": tool_name,
+                            "arguments": arguments,
+                            "running": True,
+                        },
+                    )
                 if qq_progress and label:
                     # 过程信息只能追加在已下发内容之后，不能改写前缀；
                     # 装不下时另起一条消息，优先把调用链发完
                     await emit_progress(label)
+                live_output = {"text": "", "at": 0.0}
+
+                async def on_tool_output(chunk: str) -> None:
+                    if not chunk:
+                        return
+                    if len(live_output["text"]) < MAX_TOOL_LIVE_CHARS:
+                        live_output["text"] += chunk
+                    now = time.monotonic()
+                    if now - live_output["at"] < 0.4:
+                        return
+                    live_output["at"] = now
+                    if tool_row:
+                        self._contexts.update_tool(tool_row, live_output["text"])
+                    if label:
+                        await publish_live(
+                            "tool",
+                            label,
+                            True,
+                            extra={
+                                "id": tool_call_id,
+                                "name": tool_name,
+                                "arguments": arguments,
+                                "result": live_output["text"],
+                                "running": True,
+                            },
+                        )
+
                 if tool_name == SHOW_FILE_TOOL:
                     result = await run_tool_with_heartbeat(
                         show_file_to_user(arguments)
@@ -2189,22 +2223,55 @@ class ChatHandler:
                             reply_seq,
                             unlimited=unlimited,
                             image_sink=image_sink,
+                            output_sink=on_tool_output,
                         )
                     )
                 if run_state is not None:
                     run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
-                working.append(
-                    self._append_turn_message(
+                if tool_row:
+                    shown = self._contexts.finish_tool(
+                        tool_row,
                         event.context_key,
                         task_id,
+                        result,
+                        quota_bytes=self._workspace_quota(event),
+                    )
+                    working.append(
                         {
                             "role": "tool",
                             "tool_call_id": tool_call_id,
-                            "content": result,
-                        },
-                        quota_bytes=self._workspace_quota(event),
+                            "name": tool_name,
+                            "content": shown,
+                        }
                     )
-                )
+                else:
+                    working.append(
+                        self._append_turn_message(
+                            event.context_key,
+                            task_id,
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "name": tool_name,
+                                "content": result,
+                            },
+                            quota_bytes=self._workspace_quota(event),
+                        )
+                    )
+                if label:
+                    await publish_live(
+                        "tool",
+                        label,
+                        True,
+                        extra={
+                            "id": tool_call_id,
+                            "name": tool_name,
+                            "arguments": arguments,
+                            "result": result,
+                            "running": False,
+                            "ok": result_ok(result),
+                        },
+                    )
             if image_sink:
                 # view_image 读取的图片随下一轮请求发给模型，图片本身不写库
                 parts: list[dict] = []
@@ -2258,7 +2325,11 @@ class ChatHandler:
             chunks, unsent = await self._reply(
                 event,
                 tail,
-                start_seq=1 if stream_count == 0 else reply_seq["next"],
+                start_seq=(
+                max(1, event.reply_seq_start)
+                if stream_count == 0
+                else reply_seq["next"]
+            ),
                 markdown=markdown_enabled,
                 record=False,
                 task_id=task_id,
@@ -2321,6 +2392,7 @@ class ChatHandler:
                     assistant_row,
                     final_text,
                     reasoning=reasoning_text or None,
+                    reasoning_seconds=round_seconds(),
                 )
             else:
                 final_message: dict = {
@@ -2329,6 +2401,8 @@ class ChatHandler:
                 }
                 if reasoning_text:
                     final_message["reasoning_content"] = reasoning_text
+                if round_seconds():
+                    final_message["reasoning_seconds"] = round_seconds()
                 self._contexts.append(
                     event.context_key, task_id, final_message
                 )
@@ -2360,6 +2434,7 @@ class ChatHandler:
         reply_seq: dict | None,
         unlimited: bool = False,
         image_sink: list[tuple[str, str]] | None = None,
+        output_sink: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
         try:
             return await self._dispatch_tool(
@@ -2369,6 +2444,7 @@ class ChatHandler:
                 reply_seq,
                 unlimited,
                 image_sink=image_sink,
+                output_sink=output_sink,
             )
         except asyncio.CancelledError:
             raise
@@ -2384,6 +2460,7 @@ class ChatHandler:
         reply_seq: dict | None,
         unlimited: bool = False,
         image_sink: list[tuple[str, str]] | None = None,
+        output_sink: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
         if tool_name == "send_file":
             if reply_seq is None:
@@ -2407,6 +2484,7 @@ class ChatHandler:
             arguments,
             quota_bytes=self._workspace_quota(event),
             usage=usage,
+            on_output=output_sink,
         )
         if usage and not unlimited:
             seconds = float(usage.get("sandbox_seconds") or 0.0)
@@ -2976,13 +3054,11 @@ class ChatHandler:
         return "on"
 
     def _thinking_params(self, value: str | None) -> tuple[bool, str]:
+        """会话思考设置转成开关与档位；档位留空由模型条目默认档决定。"""
         if not value:
-            return (
-                self._config.llm_thinking_enabled,
-                self._config.llm_reasoning_effort,
-            )
+            return self._config.llm_thinking_enabled, ""
         if value == "off":
-            return False, self._config.llm_reasoning_effort
+            return False, ""
         return True, value
 
     # ---------- 群聊 / 兜底：普通文本 ----------
@@ -3027,6 +3103,7 @@ class ChatHandler:
             run_state.progress = progress
             run_state.progress_on = qq_progress
         reasoning_text = ""
+        reasoning_started_at = 0.0
         console_thinking = ""
         live_answer = ""
         live_at = 0.0
@@ -3037,9 +3114,14 @@ class ChatHandler:
         while True:
             state = StreamState()
             answer = ""
+            console_thinking = ""
+            live_answer = ""
 
             async def on_reasoning(chunk: str) -> None:
                 nonlocal console_thinking, live_at, reasoning_text
+                nonlocal reasoning_started_at
+                if not reasoning_started_at:
+                    reasoning_started_at = time.monotonic()
                 if len(console_thinking) < 20000:
                     console_thinking += chunk
                 if len(reasoning_text) < 20000:
@@ -3154,12 +3236,54 @@ class ChatHandler:
             for call in calls:
                 tool_name = call["function"]["name"]
                 arguments = call["function"]["arguments"]
+                tool_call_id = call["id"]
                 logger.info("调用工具 %s：%s", tool_name, arguments[:200])
                 progress.record(tool_name, arguments)
-                if console is not None:
-                    tool_label = progress.last_label
-                    if tool_label:
-                        await console.publish(key, "tool", tool_label)
+                tool_label = progress.last_label
+                tool_row = 0
+                if task_id:
+                    tool_row = self._contexts.open_tool(
+                        key, task_id, tool_call_id, tool_name
+                    )
+                if console is not None and tool_label:
+                    await console.publish(
+                        key,
+                        "tool",
+                        tool_label,
+                        extra={
+                            "id": tool_call_id,
+                            "name": tool_name,
+                            "arguments": arguments,
+                            "running": True,
+                        },
+                    )
+                live_output = {"text": "", "at": 0.0}
+
+                async def on_tool_output(chunk: str) -> None:
+                    if not chunk:
+                        return
+                    if len(live_output["text"]) < MAX_TOOL_LIVE_CHARS:
+                        live_output["text"] += chunk
+                    now = time.monotonic()
+                    if now - live_output["at"] < 0.4:
+                        return
+                    live_output["at"] = now
+                    if tool_row:
+                        self._contexts.update_tool(tool_row, live_output["text"])
+                    if console is not None and tool_label:
+                        await console.publish(
+                            key,
+                            "tool",
+                            tool_label,
+                            extra={
+                                "id": tool_call_id,
+                                "name": tool_name,
+                                "arguments": arguments,
+                                "result": live_output["text"],
+                                "running": True,
+                            },
+                        )
+
                 if tool_name == SHOW_FILE_TOOL:
                     result = await self._show_file_for_text(
                         event, arguments, display_parts
@@ -3172,21 +3296,54 @@ class ChatHandler:
                         reply_seq,
                         unlimited=unlimited,
                         image_sink=image_sink,
+                        output_sink=on_tool_output,
                     )
                 if run_state is not None and reply_seq is not None:
                     run_state.next_seq = max(run_state.next_seq, reply_seq["next"])
-                working.append(
-                    self._append_turn_message(
+                if tool_row:
+                    shown = self._contexts.finish_tool(
+                        tool_row,
                         key,
                         task_id,
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": result,
-                        },
+                        result,
                         quota_bytes=self._workspace_quota(event),
                     )
-                )
+                    working.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "name": tool_name,
+                            "content": shown,
+                        }
+                    )
+                else:
+                    working.append(
+                        self._append_turn_message(
+                            key,
+                            task_id,
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "name": tool_name,
+                                "content": result,
+                            },
+                            quota_bytes=self._workspace_quota(event),
+                        )
+                    )
+                if console is not None and tool_label:
+                    await console.publish(
+                        key,
+                        "tool",
+                        tool_label,
+                        extra={
+                            "id": tool_call_id,
+                            "name": tool_name,
+                            "arguments": arguments,
+                            "result": result,
+                            "running": False,
+                            "ok": result_ok(result),
+                        },
+                    )
             if image_sink:
                 # view_image 读取的图片随下一轮请求交给模型，图片本身不写库
                 parts: list[dict] = []
@@ -3224,8 +3381,17 @@ class ChatHandler:
             part for part in ("\n\n".join(notice_parts), answer) if part
         )
         # 最终正文入库并收尾任务，工具链在调用时已逐条写库
+        reasoning_seconds = (
+            max(1, int(round(time.monotonic() - reasoning_started_at)))
+            if reasoning_started_at
+            else None
+        )
         self._save_assistant_text(
-            key, task_id, answer, reasoning=reasoning_text or None
+            key,
+            task_id,
+            answer,
+            reasoning=reasoning_text or None,
+            reasoning_seconds=reasoning_seconds,
         )
         self._contexts.finish_task(task_id, "done")
         if run_state is not None:
@@ -3304,13 +3470,15 @@ class ChatHandler:
         self,
         event: MessageEvent,
         text: str,
-        start_seq: int = 1,
+        start_seq: int | None = None,
         markdown: bool = False,
         record: bool = True,
         max_chunks: int | None = None,
         task_id: str = "",
     ) -> tuple[int, str]:
         """发送文本，返回 (已发送分片数, 因条数上限未发送的剩余文本)。"""
+        if start_seq is None:
+            start_seq = max(1, event.reply_seq_start)
         max_replies = (
             MAX_C2C_PASSIVE_REPLIES if event.kind == "c2c" else MAX_CHUNKS
         )

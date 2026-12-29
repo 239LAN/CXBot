@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import aiohttp
 
 from config import Config, LLMProfile
+from services.llm_formats import adapter_for, clamp_effort
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +116,6 @@ class LLMClient:
         )
         if system_suffix:
             system_content = f"{system_content}\n{system_suffix}"
-        messages = [{"role": "system", "content": system_content}]
-        messages.extend(history)
         if max_tokens is not None:
             # 调用方已按用户额度/管理员上限算好本次输出上限，直接采用
             effective_max = max(1, int(max_tokens))
@@ -126,31 +125,25 @@ class LLMClient:
                 effective_max = max(
                     effective_max, self._config.llm_tool_max_tokens
                 )
-        payload: dict = {
-            "model": profile.model,
-            "messages": messages,
-            "stream": stream,
-            "max_tokens": effective_max,
-            "temperature": self._config.llm_temperature,
-        }
-        if stream:
-            # 让 API 在最后一个 chunk 返回真实 token 用量，用于计费
-            payload["stream_options"] = {"include_usage": True}
-        if profile.thinking:
-            thinking = (
-                self._config.llm_thinking_enabled
-                if thinking_enabled is None
-                else thinking_enabled
-            )
-            if thinking:
-                payload["thinking"] = {"type": "enabled"}
-                payload["reasoning_effort"] = (
-                    reasoning_effort or self._config.llm_reasoning_effort
-                )
-            else:
-                payload["thinking"] = {"type": "disabled"}
-        if tools:
-            payload["tools"] = tools
+        thinking = (
+            self._config.llm_thinking_enabled
+            if thinking_enabled is None
+            else thinking_enabled
+        )
+        effort = clamp_effort(profile, reasoning_effort)
+        adapter = adapter_for(profile)
+        payload = adapter.build_payload(
+            profile,
+            profile.model,
+            system=system_content,
+            history=history,
+            tools=tools,
+            max_tokens=effective_max,
+            stream=stream,
+            temperature=self._config.llm_temperature,
+            thinking_enabled=thinking,
+            reasoning_effort=effort,
+        )
         return payload
 
     @staticmethod
@@ -162,19 +155,17 @@ class LLMClient:
         """上游 5xx、限流与请求超时属于可重试的临时故障。"""
         return status >= 500 or status in (408, 429)
 
+    @staticmethod
+    def _adapter(profile: LLMProfile):
+        return adapter_for(profile)
+
     def _headers(self, profile: LLMProfile, attempt: int = 0) -> dict:
-        headers = {
-            "Authorization": f"Bearer {profile.api_key}",
-            "Content-Type": "application/json",
-        }
         ua = _RETRY_USER_AGENTS[attempt % len(_RETRY_USER_AGENTS)]
-        if ua:
-            headers["User-Agent"] = ua
-        return headers
+        return adapter_for(profile).headers(profile, ua)
 
     @staticmethod
     def _url(profile: LLMProfile) -> str:
-        return f"{profile.base_url}/chat/completions"
+        return adapter_for(profile).url(profile, profile.model)
 
     async def chat(
         self,
@@ -287,13 +278,14 @@ class LLMClient:
 
             try:
                 data = json.loads(raw)
-                message = data["choices"][0]["message"]
+                if not isinstance(data, dict):
+                    raise TypeError("响应不是 JSON 对象")
+                parsed = self._adapter(profile).parse_response(data)
             except (ValueError, KeyError, IndexError, TypeError) as exc:
                 raise LLMError(f"模型响应解析失败：{raw}") from exc
 
-            content = message.get("content")
-            if not isinstance(content, str):
-                content = ""
+            content = str(parsed.get("content") or "")
+            tool_calls = parsed.get("tool_calls") or []
             if self._is_client_blocked(content):
                 if attempt + 1 < attempts:
                     logger.warning("API 返回客户端限制提示，换用备用客户端标识重试")
@@ -301,16 +293,12 @@ class LLMClient:
                     continue
                 raise LLMError(f"模型拒绝了当前客户端：{content[:300]}")
             if state is not None:
-                state.tool_calls = message.get("tool_calls") or []
-                state.reasoning_content = (
-                    message.get("reasoning_content")
-                    or message.get("reasoning")
-                    or ""
-                )
-                state.finish_reason = data["choices"][0].get("finish_reason") or ""
+                state.tool_calls = tool_calls
+                state.reasoning_content = str(parsed.get("reasoning") or "")
+                state.finish_reason = str(parsed.get("finish_reason") or "")
             if not content.strip() and not (state and state.tool_calls):
                 raise LLMError(f"模型返回空内容：{raw}")
-            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
             return content.strip(), usage
 
         raise LLMError(f"模型拒绝了当前客户端：{last_raw[:300]}")
@@ -430,28 +418,12 @@ class LLMClient:
                                 f"模型调用失败：HTTP {resp.status} {raw}"
                             )
                     else:
-                        async for raw_line in resp.content:
-                            line = raw_line.decode("utf-8", "ignore").strip()
-                            if not line or line.startswith(":"):
+                        async for event in self._adapter(profile).stream_events(resp):
+                            if not isinstance(event, dict):
                                 continue
-                            if not line.startswith("data:"):
-                                continue
-
-                            data = line[len("data:") :].strip()
-                            if data == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data)
-                            except ValueError:
-                                continue
-
-                            error = chunk.get("error")
+                            error = event.get("error")
                             if error:
-                                message = (
-                                    str(error.get("message") or error)
-                                    if isinstance(error, dict)
-                                    else str(error)
-                                )
+                                message = str(error)
                                 last_block = message
                                 logger.warning("上游流式返回错误：%s", message[:300])
                                 if self._is_client_blocked(message):
@@ -463,43 +435,37 @@ class LLMClient:
                                     )
                                 raise LLMError(f"上游返回错误：{message[:300]}")
 
-                            choices = chunk.get("choices") or []
-                            usage = chunk.get("usage")
+                            usage = event.get("usage")
                             if state is not None and isinstance(usage, dict) and usage:
                                 state.usage = usage
-                            if not choices:
-                                continue
-                            choice = choices[0] if isinstance(choices[0], dict) else {}
-                            finish = choice.get("finish_reason")
-                            if state is not None and finish:
-                                state.finish_reason = finish
-                            delta = choice.get("delta") or {}
+                            finish = event.get("finish_reason")
+                            if finish:
+                                if state is not None:
+                                    state.finish_reason = str(finish)
 
-                            reasoning = delta.get("reasoning_content") or delta.get(
-                                "reasoning"
-                            )
+                            reasoning = event.get("reasoning")
                             if reasoning:
                                 if state is not None:
-                                    state.reasoning_content += reasoning
+                                    state.reasoning_content += str(reasoning)
                                 if on_reasoning is not None:
-                                    await on_reasoning(reasoning)
+                                    await on_reasoning(str(reasoning))
 
-                            if state is not None:
-                                for call in delta.get("tool_calls") or []:
-                                    self._merge_tool_call(tool_slots, call)
+                            call = event.get("tool_call")
+                            if state is not None and isinstance(call, dict):
+                                self._merge_tool_call(tool_slots, call)
 
-                            content = delta.get("content")
-                            if content and self._is_client_blocked(content):
-                                last_block = content
+                            content = event.get("content")
+                            if content and self._is_client_blocked(str(content)):
+                                last_block = str(content)
                                 if not yielded and attempt + 1 < attempts:
                                     retry = True
                                     break
                                 raise LLMError(
-                                    f"模型拒绝了当前客户端：{content[:300]}"
+                                    f"模型拒绝了当前客户端：{str(content)[:300]}"
                                 )
                             if content:
                                 yielded = True
-                                yield content
+                                yield str(content)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_block = str(exc)
                 if not yielded and attempt + 1 < attempts:

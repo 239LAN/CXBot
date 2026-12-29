@@ -122,6 +122,7 @@ class WorkspaceTools:
         *,
         quota_bytes: int | None = None,
         usage: dict | None = None,
+        on_output=None,
     ) -> str:
         """执行工具，返回给模型看的文本结果；异常不外抛。
 
@@ -131,7 +132,9 @@ class WorkspaceTools:
             max(1, quota_bytes) if quota_bytes else None
         )
         try:
-            return await self._execute(user_openid, name, arguments, usage)
+            return await self._execute(
+                user_openid, name, arguments, usage, on_output=on_output
+            )
         finally:
             self._quota_override.reset(token)
 
@@ -141,6 +144,8 @@ class WorkspaceTools:
         name: str,
         arguments: str,
         usage: dict | None = None,
+        *,
+        on_output=None,
     ) -> str:
         try:
             if name not in ALLOWED_TOOL_NAMES:
@@ -152,7 +157,11 @@ class WorkspaceTools:
             root = self._root(user_openid)
             if name == "run_command":
                 result = await self._sandbox.run(
-                    root, args.get("command"), args.get("timeout"), usage
+                    root,
+                    args.get("command"),
+                    args.get("timeout"),
+                    usage,
+                    on_output=on_output,
                 )
                 text = result.output
                 limit = self._quota_override.get() or self._quota

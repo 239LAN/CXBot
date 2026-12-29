@@ -304,54 +304,55 @@
     padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px;
   }
   #logoutBtn:hover { color: var(--text); }
-  .msg.out .bubble.rich {
-    background: transparent; padding: 0; color: var(--text);
+  /* 用户消息靠右，模型消息靠左无气泡 */
+  .msg.in { align-self: flex-end; align-items: flex-end; max-width: 72%; }
+  .msg.out { align-self: flex-start; align-items: flex-start; max-width: 82%; }
+  .msg { max-width: 82%; }
+  .msg.in .bubble {
+    background: var(--accent); color: #fff; border-radius: 10px;
+    padding: 8px 11px; white-space: pre-wrap; word-break: break-word;
+    font-size: 14px;
   }
-  .block + .block { margin-top: 6px; }
-  .block.text {
-    background: #fff; border: 1px solid var(--line); border-radius: 8px;
-    padding: 8px 10px; white-space: pre-wrap; word-break: break-word;
-    color: var(--text); font-size: 14px;
+  .msg.out .bubble {
+    background: transparent; border: 0; padding: 0; color: var(--text);
+    white-space: pre-wrap; word-break: break-word; font-size: 14px;
   }
-  details.think {
-    border: 1px solid var(--line); background: var(--panel-2);
-    border-radius: 8px; padding: 6px 10px;
+  .bubble.rich { display: flex; flex-direction: column; gap: 2px; }
+  .msg.live { align-self: flex-start; align-items: flex-start; }
+  .block { display: flex; flex-direction: column; }
+  .block + .block { margin-top: 2px; }
+  .block.text { white-space: pre-wrap; word-break: break-word; color: var(--text); font-size: 14px; }
+  .hint {
+    display: flex; align-items: center; color: var(--muted);
+    font-size: 14px; line-height: 1.6; cursor: pointer; user-select: none;
   }
-  details.think summary {
-    cursor: pointer; color: var(--muted); font-size: 12px;
-    list-style: none; user-select: none;
+  .hint .hint-label {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  details.think summary::-webkit-details-marker { display: none; }
-  details.think summary::before { content: "▸ "; }
-  details.think[open] summary::before { content: "▾ "; }
-  details.think .think-body {
-    color: var(--muted); font-size: 12px; white-space: pre-wrap;
-    word-break: break-word; margin-top: 4px; padding-left: 10px;
+  .hint .chev {
+    margin-left: 8px; font-size: 12px; opacity: 0;
+    transition: opacity .15s, transform .15s;
+  }
+  .hint:hover .chev, .block.open .chev { opacity: 1; }
+  .block.open .chev { transform: rotate(90deg); }
+  .hint-body { display: none; margin: 2px 0 6px; }
+  .block.open > .hint-body { display: block; }
+  .think-body {
+    color: var(--muted); font-size: 13px; line-height: 1.7;
+    white-space: pre-wrap; word-break: break-word; padding-left: 10px;
     border-left: 2px solid var(--line); max-height: 320px; overflow: auto;
   }
-  .tool-card {
-    border: 1px solid var(--line); background: var(--panel-2);
-    border-radius: 8px; padding: 6px 10px; font-size: 12px;
+  .cmd-box {
+    background: #fff; border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; color: #111; max-height: 280px; overflow: auto;
+    font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
   }
-  .tool-card .tool-head { display: flex; align-items: center; gap: 6px; }
-  .tool-card .tool-icon {
-    width: 18px; height: 18px; border-radius: 5px; background: #e0e7ff;
-    color: #3730a3; font-size: 11px; display: inline-flex;
-    align-items: center; justify-content: center;
+  .cmd-input, .cmd-output {
+    white-space: pre-wrap; word-break: break-word; color: #111;
   }
-  .tool-card .tool-name { font-weight: 600; color: #1f2329; }
-  .tool-card .tool-state { margin-left: auto; font-size: 11px; }
-  .tool-card .tool-state.ok { color: #14805e; }
-  .tool-card .tool-state.err { color: #b42318; }
-  .tool-card pre {
-    margin: 5px 0 0; padding: 6px 8px; border-radius: 6px; background: #fff;
-    border: 1px solid var(--line); color: #374151;
-    font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
-    white-space: pre-wrap; word-break: break-word;
-    max-height: 160px; overflow: auto;
-  }
-  .tool-card details summary {
-    cursor: pointer; color: var(--muted); font-size: 11px; margin-top: 5px;
+  .cmd-output {
+    margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line);
   }
 </style>
 </head>
@@ -574,104 +575,113 @@ function updateHeader() {
   $('mediaBtn').disabled = !currentKey;
 }
 
-const TOOL_NAMES = {
-  run_command: '执行命令',
-  show_file: '展示文件',
-  save_attachment: '保存附件',
-  view_image: '查看图片',
-  send_file: '发送文件',
-  web_search: '联网搜索',
-  web_fetch: '抓取网页',
-  generate_image: '生成图片',
-  bot_command: '执行指令',
-};
+const openBlocks = new Set();
+let stickBottom = true;
+let autoScrolling = false;
+let autoScrollTimer = null;
 
-const TOOL_ICONS = {
-  run_command: '>',
-  show_file: '文',
-  save_attachment: '存',
-  view_image: '图',
-  send_file: '发',
-  web_search: '搜',
-  web_fetch: '页',
-  generate_image: '画',
-  bot_command: '令',
-};
-
-function toolDisplayName(name) {
-  return TOOL_NAMES[name] || name || '未知工具';
+function isNearBottom() {
+  const box = $('messages');
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 60;
 }
 
-function toolIcon(name) {
-  return TOOL_ICONS[name] || '工';
+function scrollIfStuck() {
+  if (!stickBottom) return;
+  const box = $('messages');
+  autoScrolling = true;
+  box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+  clearTimeout(autoScrollTimer);
+  autoScrollTimer = setTimeout(() => { autoScrolling = false; }, 420);
 }
 
-function renderToolCard(block) {
-  const card = document.createElement('div');
-  card.className = 'tool-card';
-  const head = document.createElement('div');
-  head.className = 'tool-head';
-  const icon = document.createElement('span');
-  icon.className = 'tool-icon';
-  icon.textContent = toolIcon(block.name);
-  const name = document.createElement('span');
-  name.className = 'tool-name';
-  name.textContent = toolDisplayName(block.name);
-  head.appendChild(icon);
-  head.appendChild(name);
-  const state = document.createElement('span');
-  const hasResult = block.result !== undefined || block.text !== undefined;
-  state.className = 'tool-state ' + (block.ok === false ? 'err' : 'ok');
-  state.textContent = hasResult ? (block.ok === false ? '失败' : '完成') : '调用中';
-  head.appendChild(state);
-  card.appendChild(head);
-  const args = String(block.arguments || '').trim();
-  if (args) {
-    const pre = document.createElement('pre');
-    pre.textContent = args;
-    card.appendChild(pre);
-  }
-  const result = block.result !== undefined ? block.result : block.text;
-  if (result) {
-    const details = document.createElement('details');
-    const summary = document.createElement('summary');
-    summary.textContent = '查看结果';
-    const pre = document.createElement('pre');
-    pre.textContent = result;
-    details.appendChild(summary);
-    details.appendChild(pre);
-    card.appendChild(details);
-  }
-  return card;
+function buildToggle(box, key, labelText, bodyBuilder) {
+  box.className = 'block';
+  const hint = document.createElement('div');
+  hint.className = 'hint';
+  const label = document.createElement('span');
+  label.className = 'hint-label';
+  label.textContent = labelText;
+  const chev = document.createElement('span');
+  chev.className = 'chev';
+  chev.textContent = '›';
+  hint.appendChild(label);
+  hint.appendChild(chev);
+  const body = document.createElement('div');
+  body.className = 'hint-body';
+  bodyBuilder(body);
+  box.appendChild(hint);
+  box.appendChild(body);
+  if (openBlocks.has(key)) box.classList.add('open');
+  hint.addEventListener('click', () => {
+    const opened = box.classList.toggle('open');
+    if (opened) openBlocks.add(key); else openBlocks.delete(key);
+  });
+  return box;
 }
 
-function renderBlocks(bubble, blocks) {
-  for (const block of blocks) {
-    if (block.type === 'thinking') {
-      const details = document.createElement('details');
-      details.className = 'think';
-      const summary = document.createElement('summary');
-      summary.textContent = '思考过程';
-      const body = document.createElement('div');
-      body.className = 'think-body';
-      body.textContent = block.text || '';
-      details.appendChild(summary);
-      details.appendChild(body);
-      bubble.appendChild(details);
-    } else if (block.type === 'tool_call' || block.type === 'tool_result') {
-      bubble.appendChild(renderToolCard(block));
+function renderThinkingBlock(block, key) {
+  const finished = block.seconds !== undefined && block.seconds !== null;
+  const labelText = finished ? `已思考(${block.seconds}秒)` : '正在思考';
+  return buildToggle(document.createElement('div'), key, labelText, (body) => {
+    const content = document.createElement('div');
+    content.className = 'think-body';
+    const text = block.text && block.text !== 'AI 正在思考…' ? block.text : '';
+    content.textContent = text;
+    body.appendChild(content);
+  });
+}
+
+function renderToolBlock(block, key) {
+  const labelText = block.label || block.text || '调用工具';
+  return buildToggle(document.createElement('div'), key, labelText, (body) => {
+    const pre = document.createElement('div');
+    pre.className = 'cmd-box';
+    const inputText = block.input !== undefined && block.input !== null && block.input !== ''
+      ? String(block.input)
+      : String(block.arguments || '');
+    const input = document.createElement('div');
+    input.className = 'cmd-input';
+    if (inputText) {
+      input.textContent = inputText.split('\n').map((line) => '> ' + line).join('\n');
     } else {
-      const text = document.createElement('div');
-      text.className = 'block text';
-      text.textContent = block.text || '';
-      bubble.appendChild(text);
+      input.textContent = '> ';
     }
-  }
+    pre.appendChild(input);
+    const result = block.result !== undefined ? block.result : null;
+    const out = document.createElement('div');
+    out.className = 'cmd-output';
+    if (result !== null && result !== undefined && result !== '') {
+      out.textContent = String(result);
+    } else {
+      out.textContent = block.running ? '等待输出…' : '无输出';
+    }
+    pre.appendChild(out);
+    body.appendChild(pre);
+  });
+}
+
+function renderTextBlock(block) {
+  const el = document.createElement('div');
+  el.className = 'block text';
+  el.textContent = block.text || '';
+  return el;
+}
+
+function renderMessageBlocks(container, blocks, keyPrefix) {
+  blocks.forEach((block, index) => {
+    if (!block || !block.type) return;
+    if (block.type === 'thinking') {
+      container.appendChild(renderThinkingBlock(block, `${keyPrefix}:${index}`));
+    } else if (block.type === 'tool_call' || block.type === 'tool' || block.type === 'tool_result') {
+      container.appendChild(renderToolBlock(block, `${keyPrefix}:${index}`));
+    } else {
+      container.appendChild(renderTextBlock(block));
+    }
+  });
 }
 
 function renderMessages(messages) {
   const box = $('messages');
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   box.textContent = '';
   if (!messages.length) {
     const empty = document.createElement('div');
@@ -680,19 +690,23 @@ function renderMessages(messages) {
     box.appendChild(empty);
     return;
   }
-  for (const msg of messages) {
+  messages.forEach((msg, mIndex) => {
+    const isUser = msg.sender === 'user';
     const wrap = document.createElement('div');
-    wrap.className = 'msg ' + (msg.dir === 'out' ? 'out' : 'in');
+    wrap.className = 'msg ' + (isUser ? 'in' : 'out');
     const who = document.createElement('div');
     who.className = 'who';
-    const sender = msg.sender === 'user' ? (msg.user || '用户')
+    const sender = isUser ? (msg.user || '用户')
       : msg.sender === 'operator' ? '人工' : 'AI';
     who.textContent = `${sender} ${fmtTime(msg.ts)}`;
     const bubble = document.createElement('div');
     const blocks = Array.isArray(msg.blocks) ? msg.blocks.filter((b) => b && b.type) : [];
-    if (msg.dir === 'out' && blocks.length) {
+    if (isUser) {
+      bubble.className = 'bubble';
+      bubble.textContent = msg.text || '';
+    } else if (blocks.length) {
       bubble.className = 'bubble rich';
-      renderBlocks(bubble, blocks);
+      renderMessageBlocks(bubble, blocks, `msg:${mIndex}`);
     } else {
       bubble.className = 'bubble';
       bubble.textContent = msg.text || '';
@@ -700,18 +714,19 @@ function renderMessages(messages) {
     wrap.appendChild(who);
     wrap.appendChild(bubble);
     box.appendChild(wrap);
-  }
-  if (nearBottom) box.scrollTop = box.scrollHeight;
+  });
   renderLive();
+  scrollIfStuck();
 }
 
 function livePreviewText(live) {
   if (!live) return '';
-  if (Array.isArray(live.items)) {
-    const last = live.items[live.items.length - 1];
-    return last && last.text ? last.text : 'AI 正在处理…';
-  }
-  return live.text || 'AI 正在处理…';
+  const items = Array.isArray(live.items) ? live.items : [];
+  const last = items[items.length - 1];
+  if (!last) return live.text || 'AI 正在处理…';
+  if (last.type === 'thinking') return '正在思考';
+  if (last.type === 'tool') return last.label || last.text || '调用工具';
+  return last.text || live.text || 'AI 正在处理…';
 }
 
 function renderLive() {
@@ -719,53 +734,33 @@ function renderLive() {
   const old = document.getElementById('liveMsg');
   if (old) old.remove();
   if (!currentLive) return;
-  const items = Array.isArray(currentLive.items)
-    ? currentLive.items
-    : (currentLive.text
-      ? [{ type: currentLive.kind === 'tool' ? 'tool'
-        : currentLive.kind === 'answer' ? 'answer' : 'thinking', text: currentLive.text }]
-      : []);
+  const items = Array.isArray(currentLive.items) ? currentLive.items : [];
   if (!items.length) return;
   const wrap = document.createElement('div');
   wrap.id = 'liveMsg';
-  wrap.className = 'msg live';
+  wrap.className = 'msg out live';
   const who = document.createElement('div');
   who.className = 'who';
   who.textContent = 'AI 实时';
   const bubble = document.createElement('div');
-  bubble.className = 'bubble';
-  for (const item of items) {
-    if (!item || !item.text) continue;
+  bubble.className = 'bubble rich';
+  items.forEach((item, index) => {
+    if (!item || !item.type) return;
     if (item.type === 'thinking') {
-      const details = document.createElement('details');
-      details.className = 'live-item think';
-      if (thinkingOpen) details.open = true;
-      details.addEventListener('toggle', () => { thinkingOpen = details.open; });
-      const summary = document.createElement('summary');
-      summary.textContent = '思考过程';
-      const body = document.createElement('div');
-      body.className = 'think-body';
-      body.textContent = item.text;
-      details.appendChild(summary);
-      details.appendChild(body);
-      bubble.appendChild(details);
+      const key = `live:thinking:${item.started || index}`;
+      bubble.appendChild(renderThinkingBlock(item, key));
     } else if (item.type === 'tool') {
-      const line = document.createElement('div');
-      line.className = 'live-item tool-line';
-      line.textContent = item.text;
-      bubble.appendChild(line);
+      const key = `live:tool:${item.id || index}`;
+      bubble.appendChild(renderToolBlock(item, key));
     } else {
-      const line = document.createElement('div');
-      line.className = 'live-item answer-line';
-      line.textContent = item.text;
-      bubble.appendChild(line);
+      bubble.appendChild(renderTextBlock({ text: item.text || '' }));
     }
-  }
+  });
   if (!bubble.childNodes.length) return;
   wrap.appendChild(who);
   wrap.appendChild(bubble);
   box.appendChild(wrap);
-  box.scrollTop = box.scrollHeight;
+  scrollIfStuck();
 }
 
 async function loadMessages() {
@@ -781,6 +776,8 @@ async function loadMessages() {
 
 async function openSession(key) {
   currentKey = key;
+  stickBottom = true;
+  openBlocks.clear();
   await loadSessions();
   await loadMessages();
   await loadSessions();
@@ -800,6 +797,7 @@ async function sendMessage() {
       body: JSON.stringify({ key: currentKey, text }),
     });
     input.value = '';
+    stickBottom = true;
     await loadMessages();
     await loadSessions();
   } catch (e) {
@@ -918,6 +916,11 @@ $('input').addEventListener('keydown', (e) => {
     e.preventDefault();
     sendMessage();
   }
+});
+
+$('messages').addEventListener('scroll', () => {
+  if (autoScrolling) return;
+  stickBottom = isNearBottom();
 });
 
 checkAuth();

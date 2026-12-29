@@ -12,17 +12,19 @@ from services.admins import AdminStore, normalize_identifier
 from services.blocklist import BlockStore
 from services.minecraft import MinecraftError, ping_server
 from services.preferences import PreferenceStore
+from services.llm_formats import clamp_effort, model_levels, supported_levels
 from services.quota import QuotaManager
 from services.reset_codes import ResetCodeError, ResetCodeStore
 from services.workspace import WorkspaceTools
 
 PERIOD_LABELS = (("day", "今日"), ("week", "本周"), ("month", "本月"))
-THINKING_VALUES = {"off", "low", "medium", "high", "max", "default"}
+THINKING_VALUES = {"off", "low", "medium", "high", "xhigh", "max", "default"}
 THINKING_LABELS = {
     "off": "关闭",
     "low": "低",
     "medium": "中",
     "high": "高",
+    "xhigh": "超高",
     "max": "最高",
 }
 PROGRESS_VALUES = {
@@ -83,7 +85,7 @@ HELP_SETTINGS = """对话设置：
 /markdown — 查看 Markdown 渲染状态
 /markdown on|off|default — 开启或关闭 Markdown 渲染
 /thinking — 查看思考强度与思考显示
-/thinking off|low|medium|high|max|default — 设置思考强度
+/thinking off|low|medium|high|xhigh|max|default — 设置思考强度
 /thinking show on|off|default — 开启或关闭思考内容显示
 /progress — 查看过程显示状态
 /progress off|on|default — 开启或关闭过程显示
@@ -237,7 +239,7 @@ class CommandRouter:
             f"Markdown　{'开启' if markdown else '关闭'}",
             f"流式输出　{stream_label}",
             f"过程显示　{progress_label}",
-            f"思考强度　{self._thinking_label(thinking)}",
+            f"思考强度　{self._thinking_label(thinking, selected)}",
             f"思考显示　{reasoning_label}",
             f"模型　　{model_label}",
             "",
@@ -308,12 +310,18 @@ class CommandRouter:
         scope = event.context_key
         current = await self._preferences.get(scope, "thinking")
         show = await self._preferences.get(scope, "reasoning") == "on"
+        model_id = await self._preferences.get(scope, "model")
+        profile = self._profile_by_id(model_id)
 
         if not args:
-            return (
-                f"当前思考强度：{self._thinking_label(current)}\n"
-                f"思考显示：{'开启' if show else '关闭'}"
-            )
+            lines = [f"当前思考强度：{self._thinking_label(current, profile)}"]
+            if profile is not None:
+                lines.append(
+                    f"该模型档位：{self._profile_levels_text(profile)}，"
+                    f"默认 {profile.thinking_default}"
+                )
+            lines.append(f"思考显示：{'开启' if show else '关闭'}")
+            return "\n".join(lines)
 
         value = args[0].lower()
         if value in ("show", "display", "显示"):
@@ -328,18 +336,42 @@ class CommandRouter:
             return f"思考显示已{'开启' if mode == 'on' else '关闭'}。"
 
         if value not in THINKING_VALUES:
-            return "思考强度可选：off / low / medium / high / max / default"
+            if profile is not None:
+                return (
+                    "该模型思考强度可选："
+                    + " / ".join(supported_levels(profile))
+                    + " / default"
+                )
+            return "思考强度可选：off / low / medium / high / xhigh / max / default"
+
+        if profile is not None and value != "default":
+            allowed = supported_levels(profile)
+            if value not in allowed:
+                if value == "off":
+                    return (
+                        "该模型不支持关闭思考，可选档位："
+                        + self._profile_levels_text(profile)
+                        + "。"
+                    )
+                return (
+                    "该模型不支持该档位，可选："
+                    + " / ".join(allowed)
+                    + "。"
+                )
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
         await self._preferences.set(
             scope, "thinking", None if value == "default" else value
         )
         if value == "default":
-            return f"已恢复默认思考强度（{self._default_thinking()}）。"
+            return f"已恢复默认思考强度：{self._default_thinking(profile)}。"
         if value == "off":
             return "已关闭思考模式。"
-        note = "（low/medium 可能被官方映射为 high）" if value in ("low", "medium") else ""
-        return f"思考强度已设为 {value}{note}。"
+        if profile is not None:
+            mapped = clamp_effort(profile, value)
+            if mapped != value:
+                return f"思考强度已设为 {value}，实际发送 {mapped}。"
+        return f"思考强度已设为 {value}。"
 
     async def _progress_reply(
         self, event: MessageEvent, args: list[str]
@@ -696,16 +728,32 @@ class CommandRouter:
             return True
         return (event.group_role or "").lower() in ("owner", "admin")
 
-    def _default_thinking(self) -> str:
+    def _profile_by_id(self, model_id: str | None):
+        """按会话选定的模型标识取模型条目，Auto 返回 None。"""
+        profiles = list(getattr(self._config, "llm_profiles", []) or [])
+        if not model_id:
+            return None
+        return next((item for item in profiles if item.id == model_id), None)
+
+    @staticmethod
+    def _profile_levels_text(profile) -> str:
+        return " / ".join(model_levels(profile))
+
+    def _default_thinking(self, profile=None) -> str:
         if not self._config.llm_thinking_enabled:
             return "关闭"
+        if profile is not None:
+            return f"开启，强度 {profile.thinking_default}"
         return f"开启，强度 {self._config.llm_reasoning_effort}"
 
-    def _thinking_label(self, value: str | None) -> str:
+    def _thinking_label(self, value: str | None, profile=None) -> str:
         if value is None:
             if not self._config.llm_thinking_enabled:
                 return "关闭"
-            value = self._config.llm_reasoning_effort
+            if profile is not None:
+                value = profile.thinking_default
+            else:
+                value = self._config.llm_reasoning_effort
         return THINKING_LABELS.get(value, value)
 
     @staticmethod

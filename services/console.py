@@ -27,6 +27,7 @@ from bot.api import QQBotAPI, QQBotAPIError
 from bot.events import MessageEvent, split_text
 from services.context import CURRENT_INPUT_MARK
 from services.continuation import ContinuationStore
+from services.tool_labels import describe_tool, result_ok, tool_input
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +108,12 @@ class ManualConsole:
         self._held: set[str] = set()
         self._live: dict[str, dict] = {}
         self._started = False
+        self._handler = None
         self._load()
+
+    def bind_handler(self, handler) -> None:
+        """绑定消息处理器：未接管时控制台消息按用户身份进入正常处理流程。"""
+        self._handler = handler
 
     # ---------- 数据 ----------
 
@@ -173,13 +179,20 @@ class ManualConsole:
                 self._ws.discard(ws)
 
     async def publish(
-        self, key: str, kind: str, text: str, *, new: bool = False
+        self,
+        key: str,
+        kind: str,
+        text: str,
+        *,
+        new: bool = False,
+        extra: dict | None = None,
     ) -> None:
-        """把思考、工具调用与生成内容并入实时状态并推送（不写入历史）。
+        """把思考、工具调用与生成内容并入实时状态并推送，不写入历史。
 
-        实时状态按发生顺序累积成 items 列表，前面的思考、工具链不会被后来的内容覆盖：
-        - thinking / answer：更新同类型最后一条的全文（没有就新增一条）
-        - tool：每次追加一条工具提示，前端以灰色小字显示，不带中括号
+        实时状态按发生顺序累积成 items 列表：
+        - thinking：更新最后一条思考的全文，记录开始时间
+        - tool：按调用 ID 合并，同类调用更新参数、实时输出与状态
+        - answer：更新最后一段正文的全文，同时结束思考并写入耗时
         """
         live = None if new else self._live.get(key)
         if not isinstance(live, dict) or not isinstance(live.get("items"), list):
@@ -187,6 +200,8 @@ class ManualConsole:
             self._live[key] = live
         items = live["items"]
         content = text or ""
+        now = time.time()
+        data = dict(extra or {})
         if kind == "tool":
             if (
                 items
@@ -194,22 +209,60 @@ class ManualConsole:
                 and items[-1].get("text") == "AI 正在思考…"
             ):
                 items.pop()
-            items.append({"type": "tool", "text": content})
-        elif kind in ("thinking", "answer"):
-            if kind == "answer" and items:
-                if (
-                    items[-1].get("type") == "thinking"
-                    and items[-1].get("text") == "AI 正在思考…"
-                ):
-                    items.pop()
-            if items and items[-1].get("type") == kind:
+            self._close_thinking(live, items, now)
+            call_id = str(data.get("id") or "")
+            target = None
+            if call_id:
+                for item in reversed(items):
+                    if item.get("type") == "tool" and item.get("id") == call_id:
+                        target = item
+                        break
+            if target is not None:
+                if content:
+                    target["text"] = content
+                target.update(data)
+            else:
+                item = {"type": "tool", "text": content, "started": now}
+                item.update(data)
+                items.append(item)
+        elif kind == "thinking":
+            if items and items[-1].get("type") == "thinking":
                 items[-1]["text"] = content
             else:
-                items.append({"type": kind, "text": content})
+                items.append({"type": "thinking", "text": content, "started": now})
+                live["thinking_start"] = now
+        elif kind == "answer":
+            if (
+                items
+                and items[-1].get("type") == "thinking"
+                and items[-1].get("text") == "AI 正在思考…"
+            ):
+                items.pop()
+            self._close_thinking(live, items, now)
+            if items and items[-1].get("type") == "answer":
+                items[-1]["text"] = content
+            else:
+                items.append({"type": "answer", "text": content})
         else:
             items.append({"type": "status", "text": content})
-        live["ts"] = time.time()
+        live["ts"] = now
         await self._broadcast({"type": "live", "key": key, "live": live})
+
+    @staticmethod
+    def _close_thinking(live: dict, items: list, now: float) -> None:
+        """思考结束时给最后一条思考写入耗时，供前端显示已思考用时。"""
+        for item in reversed(items):
+            if item.get("type") != "thinking":
+                break
+            if item.get("seconds") is None:
+                started = float(
+                    item.get("started")
+                    or live.get("thinking_start")
+                    or live.get("ts")
+                    or now
+                )
+                item["seconds"] = max(1, int(round(now - started)))
+            break
 
     async def clear_live(self, key: str) -> None:
         if self._live.pop(key, None) is not None:
@@ -303,19 +356,21 @@ class ManualConsole:
             "user": event.user_openid,
         }
         key = event.context_key
+        synthetic = bool(getattr(event, "synthetic", False))
         async with self._lock:
             entry = self._entry(key)
             self._append(key, message)
-            entry["unread"] += 1
-            entry["last"] = {
-                "msg_id": event.msg_id,
-                "kind": event.kind,
-                "user_openid": event.user_openid,
-                "group_openid": event.group_openid or "",
-                "mentioned": bool(event.mentioned),
-                "msg_seq": 1,
-                "ts": time.time(),
-            }
+            if not synthetic:
+                entry["unread"] += 1
+                entry["last"] = {
+                    "msg_id": event.msg_id,
+                    "kind": event.kind,
+                    "user_openid": event.user_openid,
+                    "group_openid": event.group_openid or "",
+                    "mentioned": bool(event.mentioned),
+                    "msg_seq": 1,
+                    "ts": time.time(),
+                }
             self._save()
             held = key in self._held
         await self._broadcast({"type": "message", "key": key, "held": held})
@@ -346,10 +401,12 @@ class ManualConsole:
         await self._broadcast({"type": "message", "key": key, "held": key in self._held})
 
     async def send(self, key: str, text: str) -> str:
-        """人工发送回复，失败时返回错误信息。"""
+        """控制台发送消息：接管中按人工回复发出，未接管按用户身份进入正常处理。"""
         text = (text or "").strip()
         if not text:
             return "内容不能为空"
+        if key not in self._held:
+            return await self._send_as_user(key, text)
         async with self._lock:
             entry = self._sessions.get(key)
             last = dict(entry.get("last") or {}) if entry else {}
@@ -424,6 +481,45 @@ class ManualConsole:
             )
             self._save()
         await self._broadcast({"type": "message", "key": key, "held": key in self._held})
+        return ""
+
+    async def _send_as_user(self, key: str, text: str) -> str:
+        """未开启人工接管时，把控制台消息按用户消息送进正常处理流程。"""
+        handler = self._handler
+        if handler is None:
+            return "消息处理器尚未就绪"
+        kind, _, target = key.partition(":")
+        if kind not in ("c2c", "group") or not target:
+            return "会话标识无法识别"
+        async with self._lock:
+            entry = self._sessions.get(key)
+            last = dict(entry.get("last") or {}) if entry else {}
+        user_openid = (
+            str(last.get("user_openid") or "") if kind == "group" else target
+        )
+        if kind == "group" and not user_openid:
+            return "该群没有可用的发言成员记录，请先等用户发一条消息"
+        max_replies = (
+            MAX_GROUP_REPLIES if kind == "group" else MAX_C2C_REPLIES
+        )
+        last_ts = float(last.get("ts") or 0)
+        start_seq = max(1, int(last.get("msg_seq") or 1))
+        use_passive = (
+            bool(last.get("msg_id"))
+            and time.time() - last_ts <= PASSIVE_WINDOW
+            and start_seq <= max_replies
+        )
+        event = MessageEvent(
+            kind=kind,
+            msg_id=str(last.get("msg_id") or "") if use_passive else "",
+            content=text,
+            user_openid=user_openid,
+            group_openid=target if kind == "group" else None,
+            mentioned=True,
+            synthetic=True,
+            reply_seq_start=start_seq if use_passive else 1,
+        )
+        await handler.handle(event)
         return ""
 
     async def send_media(
@@ -639,16 +735,6 @@ class ManualConsole:
         return "\n".join(lines).strip()
 
     @staticmethod
-    def _tool_result_ok(text: str) -> bool:
-        stripped = str(text or "").strip()
-        first = stripped.splitlines()[0] if stripped else ""
-        if first.startswith("退出码："):
-            return first == "退出码：0"
-        return not first.startswith(
-            ("工具执行失败", "工具执行异常", "工具参数错误", "工具参数不是有效 JSON")
-        )
-
-    @staticmethod
     def _tool_call_block(call: dict) -> dict | None:
         function = call.get("function")
         if not isinstance(function, dict):
@@ -661,7 +747,9 @@ class ManualConsole:
             "type": "tool_call",
             "id": str(call.get("id") or ""),
             "name": name,
+            "label": describe_tool(name, arguments),
             "arguments": arguments,
+            "input": tool_input(name, arguments),
         }
 
     @staticmethod
@@ -700,7 +788,13 @@ class ManualConsole:
                 blocks: list[dict] = []
                 reasoning = str(item.get("reasoning_content") or "").strip()
                 if reasoning:
-                    blocks.append({"type": "thinking", "text": reasoning})
+                    blocks.append(
+                        {
+                            "type": "thinking",
+                            "text": reasoning,
+                            "seconds": item.get("reasoning_seconds"),
+                        }
+                    )
                 if text.strip():
                     blocks.append({"type": "text", "text": text})
                 for call in item.get("tool_calls") or []:
@@ -737,8 +831,10 @@ class ManualConsole:
                 block = call_blocks.get(call_id)
                 if block is not None:
                     block["result"] = text
-                    block["ok"] = ManualConsole._tool_result_ok(text)
+                    block["ok"] = result_ok(text)
+                    block["running"] = False
                     continue
+                tool_name = str(item.get("name") or "")
                 rendered.append(
                     {
                         "dir": "out",
@@ -748,9 +844,11 @@ class ManualConsole:
                             {
                                 "type": "tool_result",
                                 "id": call_id,
-                                "name": str(item.get("name") or ""),
+                                "name": tool_name,
+                                "label": describe_tool(tool_name, "{}"),
                                 "text": text,
-                                "ok": ManualConsole._tool_result_ok(text),
+                                "result": text,
+                                "ok": result_ok(text),
                             }
                         ],
                         "ts": ts,

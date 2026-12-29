@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.17-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.18-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -115,7 +115,7 @@
 | `/markdown` | 查看 Markdown 渲染状态 |
 | `/markdown on\|off\|default` | 开 / 关 Markdown 渲染 |
 | `/thinking` | 查看思考强度与思考显示 |
-| `/thinking off\|low\|medium\|high\|max\|default` | 调整思考强度 |
+| `/thinking off\|low\|medium\|high\|xhigh\|max\|default` | 调整思考强度 |
 | `/thinking show on\|off\|default` | 开 / 关思考内容显示，流式与非流式均生效，群聊需管理员 |
 | `/stream` | 查看流式输出状态 |
 | `/stream on\|off\|default` | 开 / 关流式输出，仅私聊 |
@@ -164,7 +164,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.17-install.sh
+sudo bash cxbot-1.2.18-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：
@@ -208,7 +208,12 @@ Python 3.10+。图片处理依赖 Pillow，大图与非常规格式会转成 JPE
 | `bot.app_id` | QQ 机器人 AppID |
 | `llm.base_url` | 模型接口地址，默认 `https://api.deepseek.com` |
 | `llm.model` | 默认模型名 |
-| `llm.profiles` | 可切换模型列表，每项含 id、label、base_url、api_key_env、model、rate、thinking |
+| `llm.profiles` | 可切换模型列表，每项含 id、label、base_url、api_key_env、model、rate、thinking、request_format、thinking_style、thinking_levels、thinking_default |
+| `llm.reasoning_effort` | 全局默认思考档位，模型条目未写 thinking_default 时使用，默认 `high` |
+| `llm.profiles[].request_format` | 请求协议：`openai_chat`、`anthropic_messages`、`openai_responses`，默认 `openai_chat` |
+| `llm.profiles[].thinking_style` | 思考参数写法：`auto`、`openai`、`effort`、`anthropic`、`off`，默认 `auto` 按协议选择 |
+| `llm.profiles[].thinking_levels` | 模型支持的思考档位，取值为 `low`、`medium`、`high`、`xhigh`、`max`，默认 `low, high, max` |
+| `llm.profiles[].thinking_default` | 模型默认思考档位，默认 `high`，必须出现在 thinking_levels 中 |
 | `output.default_tokens` / `output.max_tokens` | 单次输出默认上限 65536，最大可设置 393216 |
 | `context.default_tokens` / `context.max_tokens` | 上下文默认预算 393216，最大可设置 1048576 |
 | `context.dir` / `context.db` | 旧版上下文迁移目录与 SQLite 数据库路径 |

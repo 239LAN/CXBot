@@ -139,6 +139,8 @@ async def run(config: Config) -> None:
             continuations=continuations,
             web=web,
         )
+        if console is not None:
+            console.bind_handler(handler)
         gateway = GatewayClient(
             config,
             api,

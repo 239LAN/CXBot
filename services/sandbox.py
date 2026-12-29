@@ -25,6 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Awaitable, Callable
 
 try:
     import resource
@@ -143,6 +144,7 @@ class CommandSandbox:
         command: str,
         timeout: float | None = None,
         usage: dict | None = None,
+        on_output: Callable[[str], Awaitable[None]] | None = None,
     ) -> SandboxResult:
         if not isinstance(command, str) or not command.strip():
             return SandboxResult("命令不能为空")
@@ -222,6 +224,13 @@ class CommandSandbox:
                         stats["total"] += len(chunk)
                         if len(buffer) < cap:
                             buffer.extend(chunk[: cap - len(buffer)])
+                        if on_output is not None:
+                            try:
+                                await on_output(
+                                    chunk.decode("utf-8", "replace")
+                                )
+                            except Exception:
+                                logger.debug("命令输出回调异常", exc_info=True)
 
                 read_task = asyncio.create_task(drain())
                 timed_out = False

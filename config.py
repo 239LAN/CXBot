@@ -43,6 +43,12 @@ DEFAULT_IMAGE_SIZES = ("1024x1024", "1024x1792", "1792x1024")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+REQUEST_FORMATS = ("openai_chat", "anthropic_messages", "openai_responses")
+THINKING_STYLES = ("auto", "openai", "effort", "anthropic", "off")
+DEFAULT_THINKING_LEVELS = ("low", "high", "max")
+DEFAULT_THINKING_DEFAULT = "high"
+
+
 @dataclass(frozen=True)
 class LLMProfile:
     """一个可用的聊天模型连接。"""
@@ -54,6 +60,39 @@ class LLMProfile:
     model: str
     rate: float = 1.0
     thinking: bool = True
+    request_format: str = "openai_chat"
+    thinking_style: str = "auto"
+    thinking_levels: tuple[str, ...] = DEFAULT_THINKING_LEVELS
+    thinking_default: str = DEFAULT_THINKING_DEFAULT
+
+
+THINKING_VALUE_SET = ("off", "low", "medium", "high", "xhigh", "max")
+
+
+def _thinking_levels(value: object, pid: str) -> tuple[str, ...]:
+    """解析模型支持的思考档位，去重并保留顺序，缺省用 low/high/max。"""
+    if value is None:
+        return DEFAULT_THINKING_LEVELS
+    items: list[str] = []
+    if isinstance(value, str):
+        raw_items = [part for part in value.replace("，", ",").split(",")]
+    elif isinstance(value, (list, tuple)):
+        raw_items = [str(part) for part in value]
+    else:
+        raise RuntimeError(f"llm.profiles[{pid}].thinking_levels 必须是列表")
+    for raw in raw_items:
+        level = str(raw).strip().lower()
+        if not level:
+            continue
+        if level not in ("low", "medium", "high", "xhigh", "max"):
+            raise RuntimeError(
+                f"llm.profiles[{pid}].thinking_levels 含非法档位：{level}"
+            )
+        if level not in items:
+            items.append(level)
+    if not items:
+        return DEFAULT_THINKING_LEVELS
+    return tuple(items)
 
 
 def _section(doc: dict, name: str) -> dict:
@@ -326,7 +365,9 @@ class Config:
         ).strip().rstrip("/") or "https://api.deepseek.com"
         llm_model = str(_pick(llm, "model", "deepseek-flash")).strip() or "deepseek-flash"
         llm_thinking_enabled = _flag(llm.get("thinking"), True)
-        llm_reasoning_effort = str(_pick(llm, "reasoning_effort", "low")).strip().lower() or "low"
+        llm_reasoning_effort = str(
+            _pick(llm, "reasoning_effort", DEFAULT_THINKING_DEFAULT)
+        ).strip().lower() or DEFAULT_THINKING_DEFAULT
 
         profiles: list[LLMProfile] = []
         raw_profiles = llm.get("profiles")
@@ -353,6 +394,34 @@ class Config:
                 if rate <= 0:
                     rate = 1.0
                 thinking = _as_bool(item.get("thinking"), True)
+                request_format = (
+                    str(item.get("request_format") or "openai_chat").strip().lower()
+                )
+                if request_format not in REQUEST_FORMATS:
+                    raise RuntimeError(
+                        f"llm.profiles[{pid}].request_format 只能是 "
+                        + " / ".join(REQUEST_FORMATS)
+                    )
+                thinking_style = (
+                    str(item.get("thinking_style") or "auto").strip().lower()
+                )
+                if thinking_style not in THINKING_STYLES:
+                    raise RuntimeError(
+                        f"llm.profiles[{pid}].thinking_style 只能是 "
+                        + " / ".join(THINKING_STYLES)
+                    )
+                thinking_levels = _thinking_levels(
+                    item.get("thinking_levels"), pid
+                )
+                raw_default = str(item.get("thinking_default") or "").strip().lower()
+                if raw_default and raw_default not in THINKING_VALUE_SET:
+                    raise RuntimeError(
+                        f"llm.profiles[{pid}].thinking_default 取值不合法：{raw_default}"
+                    )
+                if not raw_default:
+                    raw_default = llm_reasoning_effort
+                if raw_default not in thinking_levels:
+                    raw_default = thinking_levels[-1]
                 profiles.append(
                     LLMProfile(
                         id=pid,
@@ -362,9 +431,19 @@ class Config:
                         model=model,
                         rate=rate,
                         thinking=thinking,
+                        request_format=request_format,
+                        thinking_style=thinking_style,
+                        thinking_levels=thinking_levels,
+                        thinking_default=raw_default,
                     )
                 )
         if not profiles:
+            default_levels = DEFAULT_THINKING_LEVELS
+            default_effort = (
+                llm_reasoning_effort
+                if llm_reasoning_effort in default_levels
+                else default_levels[-1]
+            )
             profiles.append(
                 LLMProfile(
                     id="default",
@@ -374,6 +453,8 @@ class Config:
                     model=llm_model,
                     rate=1.0,
                     thinking=llm_thinking_enabled,
+                    thinking_levels=default_levels,
+                    thinking_default=default_effort,
                 )
             )
 

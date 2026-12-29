@@ -145,6 +145,9 @@ def _normalize(
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
         item["reasoning_content"] = reasoning[:MAX_STORED_TEXT]
+    seconds = message.get("reasoning_seconds")
+    if isinstance(seconds, (int, float)) and seconds > 0:
+        item["reasoning_seconds"] = round(float(seconds), 1)
     ts = message.get("ts")
     if not isinstance(ts, (int, float)):
         ts = stored_at if stored_at is not None else time.time()
@@ -330,6 +333,17 @@ def _trim(
     while kept and kept[0].get("role") != "user":
         kept.pop(0)
     return kept
+
+
+def _load_extra(raw: object) -> dict:
+    """解析 extra 列的 JSON 文本，格式异常时返回空字典。"""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 class ContextStore:
@@ -560,7 +574,13 @@ class ContextStore:
         item = _normalize(message, task_id=task_id)
         role = item["role"]
         content = item["content"]
-        extra_keys = ("tool_calls", "tool_call_id", "name", "reasoning_content")
+        extra_keys = (
+            "tool_calls",
+            "tool_call_id",
+            "name",
+            "reasoning_content",
+            "reasoning_seconds",
+        )
         extra = {k: item[k] for k in extra_keys if k in item}
         tokens = estimate_message_tokens(item)
         cur = self._conn.execute(
@@ -616,6 +636,90 @@ class ContextStore:
             self._enforce_store_cap(key)
         return shown
 
+    def open_tool(
+        self, key: str, task_id: str, tool_call_id: str, name: str
+    ) -> int:
+        """开一条工具结果消息，命令输出在执行过程中逐步写入。"""
+        with self._lock:
+            return self._insert_message(
+                key,
+                task_id,
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "name": name,
+                    "content": "",
+                },
+            )
+
+    def update_tool(self, row_id: int, content: str) -> None:
+        """更新工具结果消息的当前内容，用于控制台实时查看。"""
+        if not row_id:
+            return
+        text = str(content or "")
+        if len(text) > MAX_STORED_TEXT:
+            text = text[:MAX_STORED_TEXT] + "\n…（内容过长，只保存了前面一部分）"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT key, extra FROM messages WHERE id = ?",
+                (row_id,),
+            ).fetchone()
+            if row is None:
+                return
+            extra = _load_extra(row["extra"])
+            tokens = estimate_message_tokens(
+                {
+                    "role": "tool",
+                    "content": text,
+                    "tool_call_id": str(extra.get("tool_call_id") or ""),
+                    "name": str(extra.get("name") or ""),
+                }
+            )
+            self._conn.execute(
+                "UPDATE messages SET content = ?, tokens = ? WHERE id = ?",
+                (text, tokens, row_id),
+            )
+
+    def finish_tool(
+        self,
+        row_id: int,
+        key: str,
+        task_id: str,
+        content: str,
+        *,
+        quota_bytes: int | None = None,
+    ) -> str:
+        """写入工具结果终稿，返回最终进上下文的文本，过长时溢出到工作空间文件。"""
+        shown, blob = self._spill(key, task_id, content, quota_bytes)
+        if not row_id:
+            return shown
+        text = str(shown or "")
+        if len(text) > MAX_STORED_TEXT:
+            text = text[:MAX_STORED_TEXT] + "\n…（内容过长，只保存了前面一部分）"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT key, extra FROM messages WHERE id = ?",
+                (row_id,),
+            ).fetchone()
+            if row is None:
+                return shown
+            extra = _load_extra(row["extra"])
+            tokens = estimate_message_tokens(
+                {
+                    "role": "tool",
+                    "content": text,
+                    "tool_call_id": str(extra.get("tool_call_id") or ""),
+                    "name": str(extra.get("name") or ""),
+                }
+            )
+            self._conn.execute(
+                "UPDATE messages SET content = ?, tokens = ?, blob = ?"
+                " WHERE id = ?",
+                (text, tokens, blob or None, row_id),
+            )
+            self._enforce_store_cap(str(row["key"]))
+        return shown
+
     def open_assistant(self, key: str, task_id: str) -> int:
         """开一条助手消息（流式正文随生成更新）。"""
         with self._lock:
@@ -629,6 +733,7 @@ class ContextStore:
         content: str,
         *,
         reasoning: str | None = None,
+        reasoning_seconds: float | None = None,
         tool_calls: list | None = None,
     ) -> None:
         """更新助手消息正文 / 工具调用（被截断但没继续的内容也照存）。"""
@@ -653,6 +758,8 @@ class ContextStore:
                     extra = {}
             if reasoning:
                 extra["reasoning_content"] = reasoning
+            if reasoning_seconds:
+                extra["reasoning_seconds"] = round(float(reasoning_seconds), 1)
             if tool_calls:
                 extra["tool_calls"] = tool_calls
             tokens = estimate_message_tokens(
