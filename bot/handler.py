@@ -79,6 +79,8 @@ CANCEL_COMMANDS = {"/cancel", "/c", "/stop"}
 SETTINGS_COMMANDS = {
     "/progress",
     "/过程",
+    "/stats",
+    "/统计",
     "/markdown",
     "/md",
     "/渲染",
@@ -120,6 +122,7 @@ THINKING_STREAM_CHARS = 800  # 私聊开启思考显示时，最多把多少字�
 HEARTBEAT_INTERVAL = 8.0  # 思考或工具执行期间维持流式连接
 MAX_FULL_ANSWER_CHARS = 20000
 CONTINUE_HINT = "\n\n……\n\n发送[/继续]继续"
+STATS_RESERVE_CHARS = 96  # 任务统计行预留的正文空间
 CONTINUE_EMPTY = "没有更多需要继续的内容。"
 CONTINUE_CHARS = 1800
 GROUP_EVENT_MAX_TOKENS = 1024  # 入群自我介绍 / 新人欢迎语输出上限
@@ -171,6 +174,35 @@ def _brief_llm_error(exc: Exception) -> str:
 def _strip_leading_blank(text: str) -> str:
     """群欢迎语不以换行（或其它前导空白）开头。"""
     return (text or "").lstrip("\r\n\t \u3000")
+
+
+def _usage_output_tokens(usage: dict) -> int:
+    """取模型响应中的输出 Token 数。"""
+    try:
+        return max(0, int((usage or {}).get("completion_tokens") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _generation_seconds(state: StreamState) -> float:
+    """单轮从首 Token 到输出结束的生成耗时，首尾缺失时返回 0。"""
+    if state.first_token_at <= 0 or state.done_at <= 0:
+        return 0.0
+    return max(0.1, state.done_at - state.first_token_at)
+
+
+def _stats_block(model_label: str, tokens: int, seconds: float) -> str:
+    """任务统计行：模型名、输出 Token 数、平均每秒 Token。"""
+    lines: list[str] = []
+    if model_label:
+        lines.append(model_label)
+    if tokens > 0:
+        lines.append(f"{tokens} Token")
+        if seconds > 0:
+            speed = tokens / seconds
+            text = f"{speed:.0f}" if speed >= 100 else f"{speed:.1f}"
+            lines.append(f"{text} Token/s")
+    return "\n".join(lines)
 
 
 @dataclass
@@ -1583,7 +1615,9 @@ class ChatHandler:
 
         # 流式正文严格追加：首帧固定 STREAM_PREFIX，之后只增不减。
         # 任何“替换已下发前缀”的写法都会触发 QQ 40111001。
-        body_limit = max(300, STREAM_SAFE_CHARS - len(CONTINUE_HINT) - 16)
+        stats_on = await self._stats_enabled(event.context_key)
+        reserve = STATS_RESERVE_CHARS if stats_on else 0
+        body_limit = max(300, STREAM_SAFE_CHARS - len(CONTINUE_HINT) - 16 - reserve)
         progress = ProgressTracker()
         qq_progress = progress_mode != "off"
         if run_state is not None:
@@ -1610,6 +1644,9 @@ class ChatHandler:
         llm_error_text = ""
         rounds_exhausted = False
         output_cut = False
+        stats_model = ""
+        stats_tokens = 0
+        stats_seconds = 0.0
         push_lock = asyncio.Lock()
         flush_lock = asyncio.Lock()  # 串行化整个 flush，避免并发换流/关闭
 
@@ -2075,6 +2112,9 @@ class ChatHandler:
                 unlimited=unlimited,
                 model_rate=state.model_rate,
             )
+            stats_model = state.model_label or stats_model
+            stats_tokens += _usage_output_tokens(state.usage)
+            stats_seconds += _generation_seconds(state)
             logger.debug(
                 "流式第 %d 轮结束：正文 %d 字，思考 %d 字，工具 %d 个，finish=%s，usage=%s",
                 _round + 1,
@@ -2311,6 +2351,12 @@ class ChatHandler:
             # 补齐末尾未闭合的围栏代码块，只追加，不改动已发内容
             closing = close_fences(body)[len(body):]
             append_body(closing, STREAM_SAFE_CHARS)
+
+        if stats_on:
+            block = _stats_block(stats_model, stats_tokens, stats_seconds)
+            if block:
+                sep = "\n\n" if body else ""
+                append_body(f"{sep}{block}", STREAM_SAFE_CHARS)
 
         if not body:
             append_body(llm_error_text or FALLBACK_REPLY, STREAM_SAFE_CHARS)
@@ -3045,6 +3091,13 @@ class ChatHandler:
         """管理员工具轮次不限；普通用户受 MAX_TOOL_ROUNDS 限制。"""
         return None if unlimited else MAX_TOOL_ROUNDS
 
+    async def _stats_enabled(self, key: str) -> bool:
+        """任务统计是否开启：会话偏好优先，未设置时跟随配置。"""
+        value = await self._preferences.get(key, "stats")
+        if value is None:
+            return self._config.output_stats_footer
+        return value == "on"
+
     @staticmethod
     def _progress_mode(value: str | None) -> str:
         """过程显示开关：只有 on / off（兼容旧值 calls / full）。"""
@@ -3108,6 +3161,10 @@ class ChatHandler:
         live_answer = ""
         live_at = 0.0
         display_parts: list[str] = []
+        stats_on = await self._stats_enabled(key)
+        stats_model = ""
+        stats_tokens = 0
+        stats_seconds = 0.0
 
         round_limit = self._round_limit(unlimited)
         _round = 0
@@ -3185,6 +3242,9 @@ class ChatHandler:
             await self._charge_usage(
                 key, usage, unlimited=unlimited, model_rate=state.model_rate
             )
+            stats_model = state.model_label or stats_model
+            stats_tokens += _usage_output_tokens(state.usage)
+            stats_seconds += _generation_seconds(state)
             if not state.tool_calls:
                 if state.finish_reason == "length":
                     self._mark_needs_continue(key, True, task_id)
@@ -3377,9 +3437,12 @@ class ChatHandler:
             if rendered:
                 notice_parts.append(rendered)
         # 思考、过程链与正文按顺序拼成一份文本，统一分段发送，不拆成两类消息
-        reply_text = "\n\n".join(
-            part for part in ("\n\n".join(notice_parts), answer) if part
-        )
+        reply_parts = [part for part in ("\n\n".join(notice_parts), answer) if part]
+        if stats_on:
+            block = _stats_block(stats_model, stats_tokens, stats_seconds)
+            if block:
+                reply_parts.append(block)
+        reply_text = "\n\n".join(reply_parts)
         # 最终正文入库并收尾任务，工具链在调用时已逐条写库
         reasoning_seconds = (
             max(1, int(round(time.monotonic() - reasoning_started_at)))

@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.19-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.20-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -13,6 +13,7 @@
 - 回复以 QQ Markdown 渲染，发送失败自动回退纯文本，`/markdown off` 关闭渲染
 - 思考内容可开关显示，以 `[正在深度思考]` 开头，最多展示 800 字
 - 过程展示可开关，按发生顺序显示工具调用摘要，不展示执行结果
+- 任务结束后在回复末尾显示实际命中的模型名、输出 Token 数与平均每秒 Token
 - 长回复超出单条上限时提示 `/继续`，1 小时内有效，继续时自动补全代码围栏与表格表头
 - `/cancel` 取消当前会话正在进行的生成与工具调用
 - 单条消息装不下时自动分条，优先在换行处断开
@@ -102,6 +103,8 @@
 | `/workspace` | 查看会话空间占用 |
 | `/progress` | 查看过程显示状态 |
 | `/progress off\|on\|default` | 关 / 开过程显示，群聊需管理员 |
+| `/stats` | 查看任务统计状态 |
+| `/stats on\|off\|default` | 开 / 关任务统计，群聊需管理员 |
 | `/length` | 查看单次输出上限 |
 | `/length <tokens>\|default` | 设置输出上限，不超过最大可设置上限 |
 | `/context` | 查看上下文预算与服务端已存上下文用量 |
@@ -164,7 +167,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.19-install.sh
+sudo bash cxbot-1.2.20-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：

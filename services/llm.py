@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -49,6 +50,10 @@ class StreamState:
     usage: dict = field(default_factory=dict)
     finish_reason: str = ""
     model_rate: float = 1.0  # 实际命中模型的倍率，用于 token 计费
+    model_id: str = ""  # 实际命中模型的标识
+    model_label: str = ""  # 实际命中模型的显示名
+    first_token_at: float = 0.0  # 本轮首个输出增量的时刻
+    done_at: float = 0.0  # 本轮输出结束的时刻
 
 
 class LLMClient:
@@ -186,6 +191,8 @@ class LLMClient:
         for index, profile in enumerate(order):
             if state is not None:
                 state.model_rate = profile.rate
+                state.model_id = profile.id
+                state.model_label = profile.label or profile.model
             retries = 2 if pinned else (_MAX_RETRIES if index == 0 else 0)
             try:
                 return await self._chat_once(
@@ -326,6 +333,10 @@ class LLMClient:
                 state.finish_reason = ""
                 state.usage = {}
                 state.model_rate = profile.rate
+                state.model_id = profile.id
+                state.model_label = profile.label or profile.model
+                state.first_token_at = 0.0
+                state.done_at = 0.0
             yielded = False
             retries = 2 if pinned else (_MAX_RETRIES if index == 0 else 0)
             try:
@@ -390,6 +401,7 @@ class LLMClient:
             tool_slots: dict[int, dict] = {}
             yielded = False
             retry = False
+            first_at = 0.0
 
             try:
                 async with self._session.post(
@@ -445,12 +457,16 @@ class LLMClient:
 
                             reasoning = event.get("reasoning")
                             if reasoning:
+                                if not first_at:
+                                    first_at = time.monotonic()
                                 if state is not None:
                                     state.reasoning_content += str(reasoning)
                                 if on_reasoning is not None:
                                     await on_reasoning(str(reasoning))
 
                             call = event.get("tool_call")
+                            if call and not first_at:
+                                first_at = time.monotonic()
                             if state is not None and isinstance(call, dict):
                                 self._merge_tool_call(tool_slots, call)
 
@@ -464,6 +480,8 @@ class LLMClient:
                                     f"模型拒绝了当前客户端：{str(content)[:300]}"
                                 )
                             if content:
+                                if not first_at:
+                                    first_at = time.monotonic()
                                 yielded = True
                                 yield str(content)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -500,6 +518,9 @@ class LLMClient:
                     await asyncio.sleep(0.6)
                     continue
                 raise LLMError("上游返回空内容，请稍后重试")
+            if state is not None:
+                state.first_token_at = first_at
+                state.done_at = time.monotonic()
             return
 
         raise LLMError(f"模型拒绝了当前客户端：{last_block[:300]}")

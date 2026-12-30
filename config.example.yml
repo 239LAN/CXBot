@@ -64,6 +64,8 @@ llm:
 output:
   default_tokens: 65536
   max_tokens: 393216
+  # 任务结束后在回复末尾显示模型名、输出 Token 数与平均速度
+  stats_footer: true
 
 # 上下文预算（token）与存储位置
 context:

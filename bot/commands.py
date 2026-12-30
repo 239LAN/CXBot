@@ -39,6 +39,15 @@ PROGRESS_VALUES = {
     "仅调用": "on",
     "开启": "on",
 }
+STATS_VALUES = {
+    "off": "off",
+    "关闭": "off",
+    "不显示": "off",
+    "default": None,
+    "默认": None,
+    "on": "on",
+    "开启": "on",
+}
 
 GROUP_SETTINGS_DENIED = "只有群主、群管理员或 Bot 管理员可以修改本群设置。"
 UNKNOWN_COMMAND_REPLY = "未知指令。发送 /help 查看可用指令。"
@@ -89,6 +98,8 @@ HELP_SETTINGS = """对话设置：
 /thinking show on|off|default — 开启或关闭思考内容显示
 /progress — 查看过程显示状态
 /progress off|on|default — 开启或关闭过程显示
+/stats — 查看任务统计状态
+/stats on|off|default — 开启或关闭任务统计
 /length — 查看单次输出上限
 /length <tokens>|default — 设置单次输出上限，参数为 token 数
 /context — 查看上下文预算与服务端上下文用量
@@ -174,6 +185,8 @@ class CommandRouter:
             return await self._thinking_reply(event, args)
         if command in ("/progress", "/过程"):
             return await self._progress_reply(event, args)
+        if command in ("/stats", "/统计"):
+            return await self._stats_reply(event, args)
         if command in ("/length", "/输出", "/长度"):
             return await self._length_reply(event, args)
         if command in ("/context", "/上下文"):
@@ -215,6 +228,7 @@ class CommandRouter:
         markdown = await self._preferences.get(scope, "markdown") != "off"
         thinking = await self._preferences.get(scope, "thinking")
         progress = await self._preferences.get(scope, "progress")
+        stats = await self._preferences.get(scope, "stats")
         reasoning = await self._preferences.get(scope, "reasoning")
         model_id = await self._preferences.get(scope, "model")
         profiles = list(getattr(self._config, "llm_profiles", []) or [])
@@ -239,6 +253,7 @@ class CommandRouter:
             f"Markdown　{'开启' if markdown else '关闭'}",
             f"流式输出　{stream_label}",
             f"过程显示　{progress_label}",
+            f"任务统计　{self._stats_label(stats)}",
             f"思考强度　{self._thinking_label(thinking, selected)}",
             f"思考显示　{reasoning_label}",
             f"模型　　{model_label}",
@@ -394,6 +409,29 @@ class CommandRouter:
         if stored is None:
             return "过程显示已关闭。"
         return "过程显示已开启：回复中显示命令与工具调用。"
+
+    async def _stats_reply(self, event: MessageEvent, args: list[str]) -> str:
+        scope = event.context_key
+        current = await self._preferences.get(scope, "stats")
+        default_label = "开启" if self._config.output_stats_footer else "关闭"
+        if not args:
+            if current is None:
+                head = f"任务统计：默认{default_label}"
+            else:
+                head = f"任务统计：{self._stats_label(current)}"
+            return f"{head}\n可设为 off / on"
+        value = args[0].lower()
+        if value not in STATS_VALUES:
+            return "用法：/stats on|off|default"
+        if not self._can_change_settings(event):
+            return GROUP_SETTINGS_DENIED
+        stored = STATS_VALUES[value]
+        await self._preferences.set(scope, "stats", stored)
+        if stored is None:
+            return f"任务统计已恢复默认：{default_label}。"
+        if stored == "on":
+            return "任务统计已开启：回复末尾显示模型名、输出 Token 数与平均速度。"
+        return "任务统计已关闭。"
 
     async def _length_reply(
         self, event: MessageEvent, args: list[str]
@@ -761,3 +799,8 @@ class CommandRouter:
         if value in (None, "", "off", "none"):
             return "不显示"
         return "开启（仅显示调用）"
+
+    def _stats_label(self, value: str | None) -> str:
+        if value is None:
+            return "开启" if self._config.output_stats_footer else "关闭"
+        return "开启" if value == "on" else "关闭"

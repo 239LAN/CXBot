@@ -217,6 +217,7 @@ class Config:
     context_max_tokens: int
     default_output_tokens: int
     max_output_tokens: int
+    output_stats_footer: bool
 
     workspace_dir: Path
     workspace_quota_bytes: int
@@ -357,6 +358,7 @@ class Config:
         default_output_tokens = min(
             max_output_tokens, max(256, _as_int(output.get("default_tokens"), 65536))
         )
+        output_stats_footer = _as_bool(output.get("stats_footer"), True)
 
         llm_key_env = _env_name(llm.get("api_key_env"), "llm.api_key_env", "LLM_API_KEY")
         llm_api_key = _env_value(llm_key_env, required=True)
@@ -519,6 +521,7 @@ class Config:
             context_max_tokens=context_max_tokens,
             default_output_tokens=default_output_tokens,
             max_output_tokens=max_output_tokens,
+            output_stats_footer=output_stats_footer,
             workspace_dir=_path(workspace.get("dir"), DATA_DIR / "workspaces"),
             workspace_quota_bytes=workspace_quota_mb * 1024 * 1024,
             workspace_admin_quota_bytes=workspace_admin_quota_mb * 1024 * 1024,
