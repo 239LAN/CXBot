@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -21,7 +22,8 @@ from services.reset_codes import ResetCodeError, ResetCodeStore
 from services.workspace import WorkspaceTools
 
 PERIOD_LABELS = (("day", "今日"), ("week", "本周"), ("month", "本月"))
-THINKING_VALUES = {"off", "low", "medium", "high", "xhigh", "max", "default"}
+THINKING_VALUES = {"off", "low", "medium", "high", "xhigh", "max", "default", "def", "默认"}
+DEFAULT_GROUP_PREFIXES = ("_", "。")
 THINKING_LABELS = {
     "off": "关闭",
     "low": "低",
@@ -36,6 +38,8 @@ PROGRESS_VALUES = {
     "关闭": None,
     "不显示": None,
     "default": None,
+    "def": None,
+    "默认": None,
     "on": "on",
     "calls": "on",
     "brief": "on",
@@ -47,6 +51,7 @@ STATS_VALUES = {
     "关闭": "off",
     "不显示": "off",
     "default": None,
+    "def": None,
     "默认": None,
     "on": "on",
     "开启": "on",
@@ -60,6 +65,7 @@ SEND_MODE_VALUES = {
     "image": "image",
     "图片": "image",
     "default": None,
+    "def": None,
     "默认": None,
 }
 SEND_MODE_LABELS = {"text": "纯文本", "markdown": "Markdown", "image": "图片"}
@@ -69,10 +75,15 @@ MOTD_IMAGE_VALUES = {
     "off": "off",
     "关闭": "off",
     "default": None,
+    "def": None,
     "默认": None,
 }
 GROUP_SETTINGS_DENIED = "只有群主、群管理员或 Bot 管理员可以修改本群设置。"
 UNKNOWN_COMMAND_REPLY = "未知指令。发送 /help 查看可用指令。"
+
+
+def _is_default(value: str) -> bool:
+    return str(value or "").strip().lower() in ("default", "def", "默认")
 
 
 def is_command_syntax_error(reply: str) -> bool:
@@ -120,9 +131,13 @@ HELP_COMMON = """基础：
 HELP_SETTINGS = """对话设置：
 /sendmode — 查看回复发送模式
 /sendmode text|markdown|image|default — 设置回复发送模式，text 为纯文本，markdown 为 QQ 渲染，image 为任务图片
-/thinking — 查看思考强度与思考显示
-/thinking off|low|medium|high|xhigh|max|default — 设置思考强度
-/thinking show on|off|default — 开启或关闭思考内容显示
+/think — 查看思考强度与思考显示
+/think off|low|medium|high|xhigh|max|default — 设置思考强度
+/thinkshow on|off|default — 开启或关闭思考内容显示
+/commandprefix — 查看命令前缀
+/commandprefix <前缀值>|default — 设置本会话命令前缀
+/prefix — 查看本群触发前缀
+/prefix add|remove|list|clear|default [值] — 管理本群触发前缀，仅群聊生效
 /progress — 查看过程显示状态
 /progress off|on|default — 开启或关闭过程显示
 /stats — 查看任务统计状态
@@ -221,8 +236,14 @@ class CommandRouter:
             return await self._quota_reply(event, args)
         if command in ("/workspace", "/空间", "/files", "/文件"):
             return await self._workspace_reply(event)
-        if command in ("/thinking", "/思考"):
+        if command in ("/think", "/thinking", "/思考"):
             return await self._thinking_reply(event, args)
+        if command in ("/thinkshow",):
+            return await self._thinking_reply(event, ["show", *args])
+        if command in ("/prefix",):
+            return await self._prefix_reply(event, text)
+        if command in ("/commandprefix",):
+            return await self._commandprefix_reply(event, args)
         if command in ("/progress", "/过程"):
             return await self._progress_reply(event, args)
         if command in ("/stats", "/统计"):
@@ -381,15 +402,23 @@ class CommandRouter:
             return "\n".join(lines)
 
         value = args[0].lower()
+        if _is_default(value):
+            value = "default"
         if value in ("show", "display", "显示"):
-            if len(args) < 2 or args[1].lower() not in ("on", "off", "default"):
-                return "用法：/thinking show on|off|default"
+            if len(args) < 2:
+                return "用法：/thinkshow on|off|default"
+            mode = args[1].lower()
+            if _is_default(mode):
+                mode = "default"
+            if mode not in ("on", "off", "default"):
+                return "用法：/thinkshow on|off|default"
             if not self._can_change_settings(event):
                 return GROUP_SETTINGS_DENIED
-            mode = args[1].lower()
             await self._preferences.set(
                 scope, "reasoning", "on" if mode == "on" else None
             )
+            if mode == "default":
+                return "思考显示已恢复默认。"
             return f"思考显示已{'开启' if mode == 'on' else '关闭'}。"
 
         if value not in THINKING_VALUES:
@@ -492,7 +521,7 @@ class CommandRouter:
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
         raw = args[0].lower()
-        if raw == "default":
+        if _is_default(raw):
             await self._preferences.set(scope, "length", None)
             return f"单次输出上限已恢复默认（{default} tokens）。"
         value = _parse_tokens(raw)
@@ -530,7 +559,7 @@ class CommandRouter:
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
         raw = args[0].lower()
-        if raw == "default":
+        if _is_default(raw):
             await self._preferences.set(scope, "context", None)
             return f"上下文预算已恢复默认（{default} tokens）。"
         value = _parse_tokens(raw)
@@ -561,7 +590,7 @@ class CommandRouter:
                 lines.append(f"{index}. {profile.label}{mark}")
             return "\n".join(lines)
 
-        if raw in ("0", "default", "auto", "默认", "自动"):
+        if raw in ("0", "default", "def", "auto", "默认", "自动"):
             if not self._can_change_settings(event):
                 return GROUP_SETTINGS_DENIED
             await self._preferences.set(scope, "model", None)
@@ -617,7 +646,7 @@ class CommandRouter:
                         f"{self._config.group_welcome_prompt}"
                     )
                 return "本群暂未设置欢迎语提示词。"
-            if payload.lower() in ("clear", "reset", "default", "清除", "清空", "默认"):
+            if payload.lower() in ("clear", "reset", "default", "def", "清除", "清空", "默认"):
                 if not self._can_change_settings(event):
                     return GROUP_SETTINGS_DENIED
                 await self._preferences.set(scope, "welcome_prompt", None)
@@ -633,10 +662,10 @@ class CommandRouter:
             tail = f"（超出 {limit} 字已截断）" if clipped else ""
             return f"已设置本群欢迎语提示词，之后的新人欢迎语会参考这段背景信息{tail}。"
 
-        if sub in ("on", "off", "default", "开启", "关闭", "默认"):
+        if sub in ("on", "off", "default", "def", "开启", "关闭", "默认"):
             if not self._can_change_settings(event):
                 return GROUP_SETTINGS_DENIED
-            if sub in ("default", "默认"):
+            if sub in ("default", "def", "默认"):
                 await self._preferences.set(scope, "welcome", None)
                 default_on = self._config.group_welcome_enabled
                 return f"已恢复默认，新人欢迎语{'开启' if default_on else '关闭'}。"
@@ -693,6 +722,8 @@ class CommandRouter:
         if not args:
             return f"发送模式：{SEND_MODE_LABELS.get(mode, mode)}（/markdown 已合并到 /sendmode）"
         value = args[0].lower()
+        if _is_default(value):
+            value = "default"
         if value not in ("on", "off", "default"):
             return "用法：/markdown on|off|default"
         if not self._can_change_settings(event):
@@ -721,6 +752,8 @@ class CommandRouter:
             return f"流式输出：{'开启' if enabled else '关闭'}{suffix}"
 
         value = args[0].lower()
+        if _is_default(value):
+            value = "default"
         if value not in ("on", "off", "default"):
             return "用法：/stream on|off|default"
         await self._preferences.set(scope, "stream", "off" if value == "off" else None)
@@ -775,6 +808,85 @@ class CommandRouter:
         if action in ("get", "show", "read", "查看"):
             return "密钥不支持查看明文，只能在命令中使用占位符 {{secret:名称}}。"
         return "用法：/secret set <名称> <值> | /secret list | /secret del <名称> | /secret rename <旧名> <新名>"
+
+    async def _group_prefixes(self, scope: str) -> list[str]:
+        raw = await self._preferences.get(scope, "group_prefixes")
+        if raw is None:
+            return list(DEFAULT_GROUP_PREFIXES)
+        try:
+            value = json.loads(raw)
+            if isinstance(value, list):
+                return [str(item) for item in value if str(item)]
+        except (ValueError, TypeError):
+            pass
+        return list(DEFAULT_GROUP_PREFIXES)
+
+    @staticmethod
+    def _valid_prefix(value: str) -> bool:
+        text = str(value or "").strip()
+        if not text or len(text) > 8 or text in ("/", "@"):
+            return False
+        return not any(ch.isspace() for ch in text)
+
+    async def _prefix_reply(self, event: MessageEvent, text: str) -> str:
+        if event.kind != "group":
+            return "该指令仅在群聊生效。"
+        scope = event.context_key
+        parts = text.split(maxsplit=2)
+        action = parts[1].lower() if len(parts) > 1 else ""
+        current = await self._group_prefixes(scope)
+        if action in ("", "list"):
+            lines = ["当前本群触发前缀有："]
+            lines.extend(current)
+            return "\n".join(lines)
+        if action in ("default", "def", "默认", "clear", "清空", "add", "remove", "添加", "移除"):
+            if not self._can_change_settings(event):
+                return GROUP_SETTINGS_DENIED
+        if action in ("default", "def", "默认"):
+            await self._preferences.set(scope, "group_prefixes", None)
+            return "已恢复默认本群触发前缀。"
+        if action in ("clear", "清空"):
+            await self._preferences.set(scope, "group_prefixes", "[]")
+            return "已清空本群触发前缀，现在只能通过 @Bot 触发。"
+        if action in ("add", "remove", "添加", "移除"):
+            if len(parts) < 3:
+                return "用法：/prefix add|remove <前缀值>"
+            value = parts[2].strip()
+            if not self._valid_prefix(value):
+                return "前缀不能为空、不能含空白、不能是 / 或 @，长度不超过 8 个字符"
+            items = list(current)
+            if action in ("add", "添加"):
+                if value in items:
+                    return f"前缀已存在：{value}"
+                if len(items) >= 10:
+                    return "触发前缀数量已达上限"
+                items.append(value)
+                await self._preferences.set(scope, "group_prefixes", json.dumps(items, ensure_ascii=False))
+                return f"已添加触发前缀：{value}"
+            if value not in items:
+                return f"前缀不存在：{value}"
+            items.remove(value)
+            await self._preferences.set(scope, "group_prefixes", json.dumps(items, ensure_ascii=False))
+            return f"已移除触发前缀：{value}"
+        return "用法：/prefix add|remove|list|clear|default [值]"
+
+    async def _commandprefix_reply(self, event: MessageEvent, args: list[str]) -> str:
+        scope = event.context_key
+        current_raw = await self._preferences.get(scope, "command_prefix")
+        current = current_raw or "/"
+        if not args:
+            suffix = "（默认）" if not current_raw else ""
+            return f"当前命令前缀：{current}{suffix}\n用法：/commandprefix <前缀值>|default"
+        value = args[0].strip()
+        if not self._can_change_settings(event):
+            return GROUP_SETTINGS_DENIED
+        if _is_default(value):
+            await self._preferences.set(scope, "command_prefix", None)
+            return "已恢复默认命令前缀：/"
+        if not self._valid_prefix(value):
+            return "命令前缀不能为空、不能含空白、不能是 / 或 @，长度不超过 8 个字符"
+        await self._preferences.set(scope, "command_prefix", value)
+        return f"命令前缀已设为：{value}"
 
     @staticmethod
     def _motd_text(result) -> str:

@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.29-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.30-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -66,6 +66,7 @@
 - Minecraft 服务器状态探测支持 SRV 记录，显示延迟、版本、在线人数与 MOTD
 - MOTD 可渲染成黑底图片，首行显示服务器地址与延时，第二、三行还原原版格式样式，支持单会话切换纯文本
 - 会话级加密密钥管理器，用户指令、模型工具与命令输出可写入密钥，命令用 {{secret:名称}} 占位符获取临时密钥文件路径，模型无法读取密钥明文，临时文件在命令结束与启动时清理
+- 支持本群触发前缀与每会话命令前缀配置，支持多行批量命令顺序执行，所有 default 参数支持 def 与 默认 别名
 
 ### 额度与计费
 
@@ -120,9 +121,11 @@
 | `/welcome prompt clear` | 清空欢迎语提示词 |
 | `/sendmode` | 查看回复发送模式 |
 | `/sendmode text\|markdown\|image\|default` | 设置回复发送模式，群聊需管理员 |
-| `/thinking` | 查看思考强度与思考显示 |
-| `/thinking off\|low\|medium\|high\|xhigh\|max\|default` | 调整思考强度 |
-| `/thinking show on\|off\|default` | 开 / 关思考内容显示，流式与非流式均生效，群聊需管理员 |
+| `/think` | 查看思考强度与思考显示 |
+| `/think off\|low\|medium\|high\|xhigh\|max\|default` | 调整思考强度 |
+| `/thinkshow on\|off\|default` | 开 / 关思考内容显示，流式与非流式均生效，群聊需管理员 |
+| `/prefix add\|remove\|list\|clear\|default [值]` | 管理本群触发前缀，仅群聊生效，群聊需管理员 |
+| `/commandprefix [前缀值\|default]` | 查看或设置本会话命令前缀，群聊需管理员 |
 | `/stream` | 查看流式输出状态 |
 | `/stream on\|off\|default` | 开 / 关流式输出，仅私聊 |
 | `/motd <地址>` | 探测 Minecraft Java 服务器，支持 SRV，显示版本与在线人数 |
@@ -175,7 +178,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.29-install.sh
+sudo bash cxbot-1.2.30-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：

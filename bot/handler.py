@@ -90,9 +90,13 @@ SETTINGS_COMMANDS = {
     "/motd",
     "/secret",
     "/密钥",
+    "/prefix",
+    "/commandprefix",
     "/markdown",
     "/md",
     "/渲染",
+    "/think",
+    "/thinkshow",
     "/thinking",
     "/思考",
     "/stream",
@@ -451,8 +455,12 @@ MODEL_COMMANDS = {
     "/markdown",
     "/md",
     "/渲染",
+    "/think",
+    "/thinkshow",
     "/thinking",
     "/思考",
+    "/prefix",
+    "/commandprefix",
     "/sendmode",
     "/发送模式",
     "/stream",
@@ -560,29 +568,38 @@ class ChatHandler:
     async def handle(self, event: MessageEvent) -> None:
         """入口：/cancel 立即处理，其余消息按会话串行在后台执行。"""
         text = (event.content or "").strip()
+        custom_prefix = await self._command_prefix(event.context_key)
+        cmd_prefixes = self._command_prefixes(custom_prefix)
         if event.kind == "group":
             joined = self._group_joined_at.get(event.group_openid or "")
             if joined is not None and time.monotonic() - joined < GROUP_INPUT_MUTE_SECONDS:
                 logger.info("入群未满一分钟，忽略群消息：%s", event.context_key)
                 return
             if not event.mentioned:
-                # 群消息全部接收模式：/ 开头交给指令路由，_ 或 。 开头视为输入，其余忽略
-                if text.startswith("/"):
+                if self._match_prefix(text, cmd_prefixes):
                     pass
-                elif text.startswith(GROUP_INPUT_PREFIXES):
-                    stripped = text[1:].strip()
-                    if not stripped and not event.attachments and not event.forward_items:
-                        logger.info("群消息触发前缀后无内容，忽略：%s", event.context_key)
-                        return
-                    event.content = stripped
-                    text = stripped
                 else:
-                    logger.info(
-                        "群消息非触发前缀，忽略：%s：%s",
-                        event.context_key,
-                        (text or "[非文本]").replace("\n", " ")[:80],
-                    )
-                    return
+                    prefixes = await self._group_trigger_prefixes(event.context_key)
+                    matched = self._match_prefix(text, prefixes)
+                    if matched:
+                        stripped = text[len(matched):].strip()
+                        if not stripped and not event.attachments and not event.forward_items:
+                            logger.info("群消息触发前缀后无内容，忽略：%s", event.context_key)
+                            return
+                        event.content = stripped
+                        text = stripped
+                    else:
+                        logger.info(
+                            "群消息非触发前缀，忽略：%s：%s",
+                            event.context_key,
+                            (text or "[非文本]").replace("\n", " ")[:80],
+                        )
+                        return
+        if "\n" not in text:
+            matched = self._match_prefix(text, cmd_prefixes)
+            if matched and matched != "/":
+                text = "/" + text[len(matched):]
+                event.content = text
         if text.lower() in CANCEL_COMMANDS:
             await self._cancel_current(event)
             return
@@ -790,6 +807,42 @@ class ChatHandler:
         # 流式消息或已发文件占用的序号之后继续，避免 msg_seq 重复
         await self._reply(event, "\n\n".join(pieces), start_seq=start_seq)
 
+    async def _handle_batch_commands(self, event: MessageEvent, text: str) -> bool:
+        custom_prefix = await self._command_prefix(event.context_key)
+        prefixes = self._command_prefixes(custom_prefix)
+        lines = text.splitlines()
+        if len(lines) < 2:
+            return False
+        normalized: list[str] = []
+        flags: list[bool] = []
+        for raw in lines:
+            line = raw.strip()
+            matched = self._match_prefix(line, prefixes)
+            flags.append(bool(matched))
+            if matched:
+                normalized.append(
+                    "/" + line[len(matched):] if matched != "/" else line
+                )
+            else:
+                normalized.append(line)
+        if not any(flags):
+            return False
+        if not all(flags):
+            return True
+        results: list[str] = []
+        for line in normalized:
+            try:
+                reply = await self._commands.route(event, line)
+            except Exception:
+                logger.exception("批量指令执行失败：%s", line)
+                reply = "指令执行失败，请稍后再试。"
+            if isinstance(reply, CommandReply):
+                reply = reply.text
+            results.append(str(reply))
+        if results:
+            await self._reply(event, "\n".join(results))
+        return True
+
     async def _handle_event(self, event: MessageEvent, state: RunState | None = None) -> None:
         key = event.context_key
         text = event.content
@@ -808,6 +861,18 @@ class ChatHandler:
         ):
             await self._reply(event, "你已被限制使用本服务。")
             return
+
+        if "\n" in (text or ""):
+            if await self._handle_batch_commands(event, text):
+                return
+        custom_prefix = await self._command_prefix(key)
+        prefixes = self._command_prefixes(custom_prefix)
+        if "\n" not in (text or ""):
+            line_text = (text or "").strip()
+            matched = self._match_prefix(line_text, prefixes)
+            if matched and matched != "/":
+                text = "/" + line_text[len(matched):]
+                event.content = text
 
         if text.strip().lower() in ("/continue", "/继续"):
             # 预留一条消息给“继续”提示，避免分条发送时提示被截断
@@ -2787,18 +2852,61 @@ class ChatHandler:
         return None
 
     def _safe_log_text(self, key: str, text: str) -> str:
-        raw = (text or "").replace("\n", " ").strip()
-        if raw.lower().startswith(("/secret", "/密钥")):
-            parts = raw.split(maxsplit=3)
-            if len(parts) >= 4 and parts[1].lower() in ("set", "add", "保存", "添加"):
-                return f"{parts[0]} {parts[1]} {parts[2]} [已隐藏]"
-            return raw[:300]
+        masked = []
+        for line in str(text or "").splitlines() or [""]:
+            raw = line.strip()
+            if raw.lower().startswith(("/secret", "/密钥")):
+                parts = raw.split(maxsplit=3)
+                if len(parts) >= 4 and parts[1].lower() in ("set", "add", "保存", "添加"):
+                    masked.append(f"{parts[0]} {parts[1]} {parts[2]} [已隐藏]")
+                else:
+                    masked.append(raw)
+            else:
+                masked.append(raw)
+        raw = " ".join(masked)
         if self._secrets is not None and self._secrets.enabled:
             try:
                 return self._secrets.redact(key, raw)[:300]
             except Exception:
                 pass
         return raw[:300]
+
+    async def _command_prefix(self, key: str) -> str:
+        raw = await self._preferences.get(key, "command_prefix")
+        if isinstance(raw, str):
+            value = raw.strip()
+            if (
+                value
+                and value != "/"
+                and value != "@"
+                and len(value) <= 8
+                and not any(ch.isspace() for ch in value)
+            ):
+                return value
+        return "/"
+
+    @staticmethod
+    def _command_prefixes(custom: str) -> list[str]:
+        return ["/"] if custom == "/" else [custom, "/"]
+
+    @staticmethod
+    def _match_prefix(text: str, prefixes: list[str]) -> str:
+        for prefix in sorted(prefixes, key=len, reverse=True):
+            if prefix and text.startswith(prefix):
+                return prefix
+        return ""
+
+    async def _group_trigger_prefixes(self, key: str) -> list[str]:
+        raw = await self._preferences.get(key, "group_prefixes")
+        if raw is None:
+            return list(GROUP_INPUT_PREFIXES)
+        try:
+            value = json.loads(raw)
+            if isinstance(value, list):
+                return [str(item) for item in value if str(item)]
+        except (ValueError, TypeError):
+            pass
+        return list(GROUP_INPUT_PREFIXES)
 
     def _public_arguments(self, scope: str, tool_name: str, arguments: str) -> str:
         text = str(arguments or "")
