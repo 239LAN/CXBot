@@ -58,6 +58,9 @@ def describe_tool(name: str, arguments: str) -> str:
         return "执行指令" + short(tool_arg(arguments, "command") or "指令", 60)
     if name == "save_attachment":
         return "保存附件"
+    if name == "secret_save":
+        secret_name = tool_arg(arguments, "name")
+        return f"保存密钥：{short(secret_name or '密钥', 40)}"
     if name == "send_file":
         return f"发送文件：{short(path, 40)}"
     if name == "generate_image":

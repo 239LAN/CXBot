@@ -73,6 +73,7 @@ class SandboxResult:
     output: str
     seconds: float = 0.0
     network_bytes: int = 0
+    stdout: str = ""
 
 
 class CommandSandbox:
@@ -288,7 +289,7 @@ class CommandSandbox:
         if self._systemd_run is None and self._allow_network:
             body += "\n（提示：当前环境无法统计沙箱网络流量，本次仅按执行时长计费）"
         return SandboxResult(
-            f"退出码：{proc.returncode}\n{body}", elapsed, network_bytes
+            f"退出码：{proc.returncode}\n{body}", elapsed, network_bytes, output
         )
 
     # ---------- 内部实现 ----------

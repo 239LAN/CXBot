@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.28-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.29-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -65,6 +65,7 @@
 - 欢迎语可用 `/welcome off` 关闭，可用 `/welcome prompt` 写入群背景信息
 - Minecraft 服务器状态探测支持 SRV 记录，显示延迟、版本、在线人数与 MOTD
 - MOTD 可渲染成黑底图片，首行显示服务器地址与延时，第二、三行还原原版格式样式，支持单会话切换纯文本
+- 会话级加密密钥管理器，用户指令、模型工具与命令输出可写入密钥，命令用 {{secret:名称}} 占位符获取临时密钥文件路径，模型无法读取密钥明文，临时文件在命令结束与启动时清理
 
 ### 额度与计费
 
@@ -126,6 +127,10 @@
 | `/stream on\|off\|default` | 开 / 关流式输出，仅私聊 |
 | `/motd <地址>` | 探测 Minecraft Java 服务器，支持 SRV，显示版本与在线人数 |
 | `/motd image on\|off\|default` | 设置 MOTD 以图片或纯文本显示，群聊需管理员 |
+| `/secret set <名称> <值>` | 保存会话密钥，群聊需管理员 |
+| `/secret list` | 列出当前会话密钥名称 |
+| `/secret del <名称>` | 删除密钥 |
+| `/secret rename <旧名> <新名>` | 重命名密钥 |
 | `/redeem <重置码>` | 使用重置码恢复额度 |
 | `/id` | 查看当前会话标识 |
 | `/gencode [数量] [天数]` | 管理员：生成重置码 |
@@ -170,7 +175,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.28-install.sh
+sudo bash cxbot-1.2.29-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：

@@ -60,6 +60,7 @@ TOOL_SCHEMAS: list[dict] = [
                 "运行环境为受限沙箱（Linux 优先使用 bubblewrap，隔离进程；仅私有空间可写），"
                 "网络是否可用由部署配置决定，通常可以访问外网，需要查网页时用 curl 抓取。"
                 "可用 cat 等命令读取默认记忆文件 MEMORY.md，或重定向写入其中。"
+                "命令中可使用 {{secret:名称}} 占位符，执行时替换为当前会话密钥库中对应密钥的临时文件路径。"
                 "不要用于安装系统软件或修改系统文件。"
             ),
             "parameters": {
@@ -76,6 +77,10 @@ TOOL_SCHEMAS: list[dict] = [
                     "timeout": {
                         "type": "integer",
                         "description": "超时秒数，范围 1-30，默认 10",
+                    },
+                    "secret_name": {
+                        "type": "string",
+                        "description": "可选，把命令标准输出直接保存为当前会话密钥库中的该名称，输出不回显",
                     },
                 },
                 "required": ["command"],
@@ -190,6 +195,31 @@ class WorkspaceTools:
         except Exception as exc:
             logger.exception("工具执行异常：%s", name)
             return f"工具执行异常：{exc}"
+
+    async def run_command_raw(
+        self,
+        user_openid: str,
+        command: str,
+        timeout=None,
+        *,
+        quota_bytes: int | None = None,
+        usage: dict | None = None,
+        on_output=None,
+    ):
+        """执行命令并返回 SandboxResult，保留原始标准输出供密钥保存使用。"""
+        token = self._quota_override.set(
+            max(1, quota_bytes) if quota_bytes else None
+        )
+        try:
+            root = self._root(user_openid)
+            result = await self._sandbox.run(
+                root, command, timeout, usage, on_output=on_output
+            )
+            limit = self._quota_override.get() or self._quota
+            await asyncio.to_thread(self._enforce_quota, root, limit)
+            return result
+        finally:
+            self._quota_override.reset(token)
 
     async def show_for_display(self, user_openid: str, arguments: str) -> str:
         """读取文件内容用于直接展示给用户；参数错误时抛出 ToolError。"""

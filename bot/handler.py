@@ -27,7 +27,9 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +62,7 @@ from services.markdown import close_fences, split_markdown_chunks_with_rest, tai
 from services.preferences import PreferenceStore
 from services.quota import QuotaManager
 from services.reset_codes import ResetCodeStore
+from services.secrets import PLACEHOLDER_RE, SecretError, SecretStore
 from services.netguard import WebError, _validate_url
 from services.tool_labels import describe_tool, result_ok
 from services.workspace import MEMORY_FILE, ToolError, WorkspaceTools
@@ -85,6 +88,8 @@ SETTINGS_COMMANDS = {
     "/sendmode",
     "/发送模式",
     "/motd",
+    "/secret",
+    "/密钥",
     "/markdown",
     "/md",
     "/渲染",
@@ -414,6 +419,29 @@ BOT_COMMAND_SCHEMA = {
     },
 }
 
+SECRET_SAVE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "secret_save",
+        "description": (
+            "把密码、令牌或密钥保存到当前会话的加密密钥库，只能写不能读；"
+            "也可以用 command 执行一条沙箱命令并把命令输出直接存为密钥，输出不会回显。"
+            "后续命令中用 {{secret:名称}} 占位符，执行时自动替换为临时密钥文件路径。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "密钥名称，字母数字与 . _ -，最长 32"},
+                "value": {"type": "string", "description": "要保存的密钥内容，与 command 二选一"},
+                "command": {"type": "string", "description": "执行命令并把标准输出保存为密钥，与 value 二选一"},
+                "reason": {"type": "string", "description": "这次保存的目的"},
+                "timeout": {"type": "integer", "description": "command 的超时秒数，范围 1-30，默认 10"},
+            },
+            "required": ["name"],
+        },
+    },
+}
+
 # 模型可代发的指令按首个词匹配，其余指令不开放
 MODEL_COMMANDS = {
     "/progress",
@@ -475,6 +503,7 @@ class ChatHandler:
         updater=None,
         continuations: ContinuationStore | None = None,
         web: WebTools | None = None,
+        secrets: SecretStore | None = None,
     ) -> None:
         self._config = config
         self._api = api
@@ -492,6 +521,23 @@ class ChatHandler:
         self._console = console
         self._updater = updater
         self._continuations = continuations or ContinuationStore(contexts)
+        if secrets is None:
+            db_path = getattr(config, "context_db", None)
+            if db_path:
+                path_obj = Path(db_path)
+                db_path = (
+                    path_obj.with_name("secrets.db")
+                    if path_obj.name
+                    else path_obj / "secrets.db"
+                )
+            else:
+                db_path = Path(tempfile.gettempdir()) / "cxbot-secrets-disabled.db"
+            secrets = SecretStore(
+                db_path,
+                os.environ.get("SECRET_MASTER_KEY", ""),
+                workspace_base=getattr(config, "workspace_dir", None),
+            )
+        self._secrets = secrets
         self._commands = CommandRouter(
             config,
             quota,
@@ -502,6 +548,7 @@ class ChatHandler:
             self._blocks,
             updater=updater,
             contexts=contexts,
+            secrets=self._secrets,
         )
         self._pending_uploads: dict[str, PendingUploads] = {}
         self._group_events_seen: dict[str, float] = {}
@@ -646,6 +693,13 @@ class ChatHandler:
         quota_bytes: int | None = None,
     ) -> dict:
         """工具链消息随写随存（不等任务结束），返回真正要放进上下文的那条。"""
+        if self._secrets is not None and self._secrets.enabled:
+            if isinstance(message.get("content"), str):
+                message = {**message, "content": self._secrets.redact(key, message["content"])}
+            if isinstance(message.get("reasoning_content"), str):
+                message = {**message, "reasoning_content": self._secrets.redact(key, message["reasoning_content"])}
+            if message.get("tool_calls"):
+                message = {**message, "tool_calls": self._sanitize_tool_calls(key, message["tool_calls"])}
         if not task_id:
             return message
         role = str(message.get("role") or "")
@@ -744,7 +798,7 @@ class ChatHandler:
             "收到消息 %s %s：%s",
             event.kind,
             key,
-            (text or "[非文本]").replace("\n", " ")[:300],
+            self._safe_log_text(key, text or "[非文本]"),
         )
 
         # 不串行化整个处理流程：沙箱任务由自身并发槽位排队，
@@ -2305,7 +2359,9 @@ class ChatHandler:
                         str(tool_message.get("content") or ""),
                         reasoning=state.reasoning_content or None,
                         reasoning_seconds=round_seconds(),
-                        tool_calls=state.tool_calls,
+                        tool_calls=self._sanitize_tool_calls(
+                            event.context_key, state.tool_calls
+                        ),
                     )
                 else:
                     self._contexts.update_assistant(
@@ -2313,7 +2369,9 @@ class ChatHandler:
                         str(tool_message.get("content") or ""),
                         reasoning=state.reasoning_content or None,
                         reasoning_seconds=round_seconds(),
-                        tool_calls=state.tool_calls,
+                        tool_calls=self._sanitize_tool_calls(
+                            event.context_key, state.tool_calls
+                        ),
                     )
                 assistant_row = 0  # 工具链结束后正文另起一条助手消息
                 if run_state is not None:
@@ -2340,8 +2398,11 @@ class ChatHandler:
                 tool_name = call["function"]["name"]
                 arguments = call["function"]["arguments"]
                 tool_call_id = call["id"]
-                logger.info("调用工具 %s：%s", tool_name, arguments[:200])
-                progress.record(tool_name, arguments)
+                public_arguments = self._public_arguments(
+                    event.context_key, tool_name, arguments
+                )
+                logger.info("调用工具 %s：%s", tool_name, public_arguments[:200])
+                progress.record(tool_name, public_arguments)
                 label = progress.last_label
                 tool_row = 0
                 if task_id:
@@ -2356,7 +2417,7 @@ class ChatHandler:
                         extra={
                             "id": tool_call_id,
                             "name": tool_name,
-                            "arguments": arguments,
+                            "arguments": public_arguments,
                             "running": True,
                         },
                     )
@@ -2369,6 +2430,8 @@ class ChatHandler:
                 async def on_tool_output(chunk: str) -> None:
                     if not chunk:
                         return
+                    if self._secrets is not None and self._secrets.enabled:
+                        chunk = self._secrets.redact(event.context_key, chunk)
                     if len(live_output["text"]) < MAX_TOOL_LIVE_CHARS:
                         live_output["text"] += chunk
                     now = time.monotonic()
@@ -2385,7 +2448,7 @@ class ChatHandler:
                             extra={
                                 "id": tool_call_id,
                                 "name": tool_name,
-                                "arguments": arguments,
+                                "arguments": public_arguments,
                                 "result": live_output["text"],
                                 "running": True,
                             },
@@ -2447,7 +2510,7 @@ class ChatHandler:
                         extra={
                             "id": tool_call_id,
                             "name": tool_name,
-                            "arguments": arguments,
+                            "arguments": public_arguments,
                             "result": result,
                             "running": False,
                             "ok": result_ok(result),
@@ -2610,7 +2673,7 @@ class ChatHandler:
             + [SEND_FILE_SCHEMA, SAVE_ATTACHMENT_SCHEMA, VIEW_IMAGE_SCHEMA]
             + self._image.schemas()
             + (self._web.schemas() if self._web is not None else [])
-            + [BOT_COMMAND_SCHEMA]
+            + [BOT_COMMAND_SCHEMA, SECRET_SAVE_SCHEMA]
         )
 
     async def _run_tool(
@@ -2624,7 +2687,7 @@ class ChatHandler:
         output_sink: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
         try:
-            return await self._dispatch_tool(
+            result = await self._dispatch_tool(
                 event,
                 tool_name,
                 arguments,
@@ -2633,6 +2696,9 @@ class ChatHandler:
                 image_sink=image_sink,
                 output_sink=output_sink,
             )
+            if self._secrets is not None and self._secrets.enabled:
+                result = self._secrets.redact(event.context_key, result)
+            return result
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2663,6 +2729,12 @@ class ChatHandler:
             return await self._run_bot_command(event, arguments)
         if tool_name in (SEARCH_TOOL, FETCH_TOOL):
             return await self._run_web_tool(event, tool_name, arguments, unlimited)
+        if tool_name == "secret_save":
+            return await self._secret_save_tool(event, arguments, unlimited, output_sink)
+        if tool_name == "run_command":
+            return await self._run_command_with_secrets(
+                event, arguments, unlimited, output_sink
+            )
 
         usage: dict = {}
         result = await self._workspace.execute(
@@ -2713,6 +2785,177 @@ class ChatHandler:
         if event.kind == "c2c" and self._admins.is_admin(event.user_openid):
             return self._config.workspace_admin_quota_bytes
         return None
+
+    def _safe_log_text(self, key: str, text: str) -> str:
+        raw = (text or "").replace("\n", " ").strip()
+        if raw.lower().startswith(("/secret", "/密钥")):
+            parts = raw.split(maxsplit=3)
+            if len(parts) >= 4 and parts[1].lower() in ("set", "add", "保存", "添加"):
+                return f"{parts[0]} {parts[1]} {parts[2]} [已隐藏]"
+            return raw[:300]
+        if self._secrets is not None and self._secrets.enabled:
+            try:
+                return self._secrets.redact(key, raw)[:300]
+            except Exception:
+                pass
+        return raw[:300]
+
+    def _public_arguments(self, scope: str, tool_name: str, arguments: str) -> str:
+        text = str(arguments or "")
+        if self._secrets is None or not self._secrets.enabled:
+            return text
+        if tool_name == "secret_save":
+            try:
+                args = json.loads(text or "{}")
+                if isinstance(args, dict):
+                    if "value" in args:
+                        args["value"] = "[已隐藏]"
+                    if isinstance(args.get("command"), str):
+                        args["command"] = self._secrets.redact(scope, args["command"])
+                    return json.dumps(args, ensure_ascii=False)
+            except (ValueError, TypeError):
+                pass
+        try:
+            return self._secrets.redact(scope, text)
+        except Exception:
+            return text
+
+    def _sanitize_tool_calls(self, scope: str, tool_calls) -> list:
+        try:
+            copied = json.loads(json.dumps(tool_calls, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return tool_calls
+        if not isinstance(copied, list):
+            return tool_calls
+        for call in copied:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if isinstance(function, dict):
+                name = str(function.get("name") or "")
+                if "arguments" in function:
+                    function["arguments"] = self._public_arguments(
+                        scope, name, str(function.get("arguments") or "")
+                    )
+        return copied
+
+    async def _secret_save_tool(
+        self, event: MessageEvent, arguments: str, unlimited: bool, output_sink
+    ) -> str:
+        if self._secrets is None or not self._secrets.enabled:
+            return "工具执行失败：密码管理器未启用，缺少 SECRET_MASTER_KEY"
+        try:
+            args = json.loads(arguments or "{}")
+        except ValueError:
+            return "工具执行失败：参数不是合法 JSON"
+        if not isinstance(args, dict):
+            return "工具执行失败：参数必须是 JSON 对象"
+        name = str(args.get("name") or "").strip()
+        value = args.get("value")
+        command = args.get("command")
+        if command is not None and str(command).strip():
+            cmd_args = {"command": str(command), "secret_name": name}
+            if args.get("timeout") is not None:
+                cmd_args["timeout"] = args["timeout"]
+            return await self._run_command_with_secrets(
+                event, json.dumps(cmd_args, ensure_ascii=False), unlimited, output_sink
+            )
+        if value is None:
+            return "工具执行失败：需要提供 value 或 command"
+        try:
+            self._secrets.set(event.context_key, name, str(value))
+            safe_name = self._secrets.validate_name(name)
+        except SecretError as exc:
+            return f"工具执行失败：{exc}"
+        return f"已保存密钥：{safe_name}"
+
+    async def _run_command_with_secrets(
+        self, event: MessageEvent, arguments: str, unlimited: bool, output_sink
+    ) -> str:
+        scope = event.context_key
+        try:
+            args = json.loads(arguments or "{}")
+        except ValueError:
+            return "工具参数不是有效 JSON，请检查命令参数。"
+        if not isinstance(args, dict):
+            return "工具参数错误：参数必须是 JSON 对象"
+        command = str(args.get("command") or "")
+        secret_name = str(args.get("secret_name") or "").strip()
+        needs_secret = bool(secret_name or PLACEHOLDER_RE.search(command))
+        if needs_secret and (self._secrets is None or not self._secrets.enabled):
+            return "工具执行失败：密码管理器未启用，缺少 SECRET_MASTER_KEY"
+        cleanup_dir = None
+        resolved = command
+        if PLACEHOLDER_RE.search(command):
+            root = self._workspace.root_for(self._workspace_key(event))
+            try:
+                resolved, cleanup_dir = self._secrets.prepare_command(
+                    scope, command, root
+                )
+            except SecretError as exc:
+                return f"工具执行失败：{exc}"
+        mod_args = dict(args)
+        mod_args["command"] = resolved
+        mod_args.pop("secret_name", None)
+        usage: dict = {}
+        async def wrapped_output(chunk: str) -> None:
+            if output_sink is None:
+                return
+            if self._secrets is not None and self._secrets.enabled:
+                chunk = self._secrets.redact(scope, chunk)
+            await output_sink(chunk)
+        raw_stdout = ""
+        try:
+            if secret_name:
+                raw_result = await self._workspace.run_command_raw(
+                    self._workspace_key(event),
+                    resolved,
+                    args.get("timeout"),
+                    quota_bytes=self._workspace_quota(event),
+                    usage=usage,
+                    on_output=wrapped_output if output_sink is not None else None,
+                )
+                result = raw_result.output
+                raw_stdout = raw_result.stdout
+            else:
+                result = await self._workspace.execute(
+                    self._workspace_key(event),
+                    "run_command",
+                    json.dumps(mod_args, ensure_ascii=False),
+                    quota_bytes=self._workspace_quota(event),
+                    usage=usage,
+                    on_output=wrapped_output if output_sink is not None else None,
+                )
+        finally:
+            if cleanup_dir is not None and self._secrets is not None:
+                self._secrets.cleanup_dir(cleanup_dir)
+        detail = ""
+        if usage and not unlimited:
+            seconds = float(usage.get("sandbox_seconds") or 0.0)
+            network = int(usage.get("network_bytes") or 0)
+            if seconds or network:
+                credits = await self._quota.charge(
+                    event.context_key,
+                    sandbox_seconds=seconds,
+                    network_bytes=network,
+                )
+                detail = f"\n（本次执行 {seconds:.2f} 秒"
+                if network:
+                    detail += f"、网络 {network / (1024 * 1024):.2f}MB"
+                detail += f"，消耗 {credits} 积分）"
+        if secret_name:
+            raw = (raw_stdout or result).strip()
+            if not raw:
+                return "工具执行失败：命令没有输出，未保存密钥" + detail
+            try:
+                self._secrets.set(scope, secret_name, raw)
+                saved = self._secrets.validate_name(secret_name)
+            except SecretError as exc:
+                return f"工具执行失败：{exc}" + detail
+            return f"命令输出已保存为密钥：{saved}" + detail
+        if self._secrets is not None and self._secrets.enabled:
+            return self._secrets.redact(scope, result) + detail
+        return result + detail
 
     async def _run_bot_command(self, event: MessageEvent, arguments: str) -> str:
         """AI 工具：以用户身份执行框架指令，语法与用户侧一致，权限沿用用户侧校验。"""
@@ -3454,8 +3697,11 @@ class ChatHandler:
                 tool_name = call["function"]["name"]
                 arguments = call["function"]["arguments"]
                 tool_call_id = call["id"]
-                logger.info("调用工具 %s：%s", tool_name, arguments[:200])
-                progress.record(tool_name, arguments)
+                public_arguments = self._public_arguments(
+                    event.context_key, tool_name, arguments
+                )
+                logger.info("调用工具 %s：%s", tool_name, public_arguments[:200])
+                progress.record(tool_name, public_arguments)
                 tool_label = progress.last_label
                 tool_row = 0
                 if task_id:
@@ -3470,7 +3716,7 @@ class ChatHandler:
                         extra={
                             "id": tool_call_id,
                             "name": tool_name,
-                            "arguments": arguments,
+                            "arguments": public_arguments,
                             "running": True,
                         },
                     )
@@ -3479,6 +3725,8 @@ class ChatHandler:
                 async def on_tool_output(chunk: str) -> None:
                     if not chunk:
                         return
+                    if self._secrets is not None and self._secrets.enabled:
+                        chunk = self._secrets.redact(event.context_key, chunk)
                     if len(live_output["text"]) < MAX_TOOL_LIVE_CHARS:
                         live_output["text"] += chunk
                     now = time.monotonic()
@@ -3495,7 +3743,7 @@ class ChatHandler:
                             extra={
                                 "id": tool_call_id,
                                 "name": tool_name,
-                                "arguments": arguments,
+                                "arguments": public_arguments,
                                 "result": live_output["text"],
                                 "running": True,
                             },
@@ -3555,7 +3803,7 @@ class ChatHandler:
                         extra={
                             "id": tool_call_id,
                             "name": tool_name,
-                            "arguments": arguments,
+                            "arguments": public_arguments,
                             "result": result,
                             "running": False,
                             "ok": result_ok(result),

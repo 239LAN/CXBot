@@ -142,7 +142,17 @@ if [[ ! -f "$ENV_FILE" ]]; then
 # WEB_SEARCH_API_KEY=
 # ASR_API_KEY=
 # IMAGE_GEN_API_KEY=
+# SECRET_MASTER_KEY=密码管理器主密钥
 ENV_TEMPLATE
+    chmod 600 "$ENV_FILE"
+fi
+if ! grep -q '^SECRET_MASTER_KEY=' "$ENV_FILE"; then
+    MASTER_KEY=$("$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(32))' 2>/dev/null || openssl rand -base64 32)
+    {
+        echo ""
+        echo "# 密码管理器主密钥，修改后已有密钥无法解密"
+        echo "SECRET_MASTER_KEY=$MASTER_KEY"
+    } >> "$ENV_FILE"
     chmod 600 "$ENV_FILE"
 fi
 

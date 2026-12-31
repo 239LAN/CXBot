@@ -13,6 +13,7 @@ from services.admins import AdminStore, normalize_identifier
 from services.blocklist import BlockStore
 from services.motd_image import render_motd_image
 from services.minecraft import MinecraftError, ping_server
+from services.secrets import SecretError
 from services.preferences import PreferenceStore
 from services.llm_formats import clamp_effort, model_levels, supported_levels
 from services.quota import QuotaManager
@@ -110,7 +111,11 @@ HELP_COMMON = """基础：
 /cancel — 取消当前会话正在进行的任务
 /redeem <重置码> — 使用重置码恢复额度
 /motd <地址> — 查询 Minecraft Java 服务器状态
-/motd image on|off|default — 设置 MOTD 以图片或文字显示"""
+/motd image on|off|default — 设置 MOTD 以图片或文字显示
+/secret set <名称> <值> — 保存密钥，群聊需管理员
+/secret list — 列出密钥名称
+/secret del <名称> — 删除密钥
+/secret rename <旧名> <新名> — 重命名密钥"""
 
 HELP_SETTINGS = """对话设置：
 /sendmode — 查看回复发送模式
@@ -185,6 +190,7 @@ class CommandRouter:
         blocks: BlockStore,
         updater=None,
         contexts=None,
+        secrets=None,
     ) -> None:
         self._config = config
         self._quota = quota
@@ -195,12 +201,15 @@ class CommandRouter:
         self._blocks = blocks
         self._updater = updater
         self._contexts = contexts
+        self._secrets = secrets
 
     async def route(self, event: MessageEvent, text: str) -> str:
         parts = text.split()
         command = parts[0].lower()
         args = parts[1:]
 
+        if command in ("/secret", "/密钥"):
+            return await self._secret_reply(event, text)
         if command in ("/help", "/帮助"):
             return help_text(
                 group=event.kind == "group",
@@ -716,6 +725,56 @@ class CommandRouter:
             return "用法：/stream on|off|default"
         await self._preferences.set(scope, "stream", "off" if value == "off" else None)
         return f"流式输出已{'关闭' if value == 'off' else '开启'}。"
+
+    async def _secret_reply(self, event: MessageEvent, text: str) -> str:
+        scope = event.context_key
+        if self._secrets is None or not getattr(self._secrets, "enabled", False):
+            return "密码管理器未启用，缺少 SECRET_MASTER_KEY。"
+        if not self._can_change_settings(event):
+            return GROUP_SETTINGS_DENIED
+        parts = text.split(maxsplit=3)
+        args = parts[1:]
+        if not args or args[0].lower() in ("list", "ls", "列表"):
+            try:
+                items = self._secrets.list(scope)
+            except SecretError as exc:
+                return f"密钥操作失败：{exc}"
+            if not items:
+                return "当前会话还没有保存密钥。通过 /secret set <名称> <值> 添加。"
+            lines = ["当前会话密钥："]
+            for item in items:
+                lines.append(f"{item['name']}  使用 {item['uses']} 次")
+            return "\n".join(lines)
+        action = args[0].lower()
+        if action in ("set", "add", "保存", "添加"):
+            if len(parts) < 4:
+                return "用法：/secret set <名称> <值>"
+            name = parts[2]
+            value = parts[3]
+            try:
+                self._secrets.set(scope, name, value)
+            except SecretError as exc:
+                return f"密钥保存失败：{exc}"
+            return f"已保存密钥：{self._secrets.validate_name(name)}"
+        if action in ("del", "delete", "rm", "删除"):
+            if len(args) < 2:
+                return "用法：/secret del <名称>"
+            try:
+                removed = self._secrets.delete(scope, args[1])
+            except SecretError as exc:
+                return f"密钥删除失败：{exc}"
+            return f"已删除密钥：{args[1]}" if removed else f"密钥不存在：{args[1]}"
+        if action in ("rename", "mv", "重命名"):
+            if len(args) < 3:
+                return "用法：/secret rename <旧名> <新名>"
+            try:
+                moved = self._secrets.rename(scope, args[1], args[2])
+            except SecretError as exc:
+                return f"密钥重命名失败：{exc}"
+            return f"已重命名密钥：{args[1]} -> {args[2]}" if moved else f"密钥不存在：{args[1]}"
+        if action in ("get", "show", "read", "查看"):
+            return "密钥不支持查看明文，只能在命令中使用占位符 {{secret:名称}}。"
+        return "用法：/secret set <名称> <值> | /secret list | /secret del <名称> | /secret rename <旧名> <新名>"
 
     @staticmethod
     def _motd_text(result) -> str:

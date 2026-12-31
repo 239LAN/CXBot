@@ -5,3 +5,5 @@ pypdf>=4.2
 Pillow>=10
 # Minecraft 查服的 SRV 记录解析（_minecraft._tcp）
 dnspython>=2.4
+# 密钥库加密存储
+cryptography>=41
