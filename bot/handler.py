@@ -418,6 +418,8 @@ BOT_COMMAND_SCHEMA = {
 MODEL_COMMANDS = {
     "/progress",
     "/过程",
+    "/stats",
+    "/统计",
     "/markdown",
     "/md",
     "/渲染",

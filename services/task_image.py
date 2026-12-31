@@ -36,6 +36,28 @@ CODE_SIZE = 24
 HEADING_SIZES = {1: 40, 2: 36, 3: 32, 4: 30, 5: 29, 6: 28}
 
 
+def _thinking_summary(blocks: list) -> tuple[bool, float]:
+    found = False
+    total = 0.0
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "thinking":
+            continue
+        found = True
+        value = block.get("seconds")
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        if seconds > 0:
+            total += seconds
+    return found, total
+
+
+def _thinking_label(total: float) -> str:
+    seconds = max(1, int(total + 0.5))
+    return f"已思考({seconds}秒)"
+
+
 def _fmt_time(ts: float) -> str:
     try:
         value = float(ts or 0)
@@ -417,6 +439,12 @@ class Layout:
 
     # ---------------- 控制台消息 ----------------
     def render_messages(self, messages: list[dict]) -> None:
+        all_blocks: list = []
+        for message in messages:
+            if isinstance(message, dict) and message.get("dir") != "in":
+                all_blocks.extend(message.get("blocks") or [])
+        has_thinking, thinking_total = _thinking_summary(all_blocks)
+        thinking_shown = False
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -435,14 +463,11 @@ class Layout:
                         continue
                     btype = block.get("type")
                     if btype == "thinking":
-                        seconds = block.get("seconds")
-                        label = (
-                            f"已思考({seconds}秒)"
-                            if seconds is not None and seconds != ""
-                            else "已思考"
-                        )
-                        self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
-                        self.y += SMALL_SIZE * 1.45 + 2
+                        if has_thinking and not thinking_shown:
+                            label = _thinking_label(thinking_total)
+                            self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
+                            self.y += SMALL_SIZE * 1.45 + 2
+                            thinking_shown = True
                     elif btype in ("tool_call", "tool", "tool_result", "tool"):
                         label = str(
                             block.get("label") or block.get("name") or "调用工具"
@@ -463,19 +488,18 @@ class Layout:
 
     def render_blocks(self, blocks: list[dict]) -> None:
         """只画思考摘要、工具调用摘要与 Markdown 正文，不含用户输入与消息头。"""
+        has_thinking, thinking_total = _thinking_summary(blocks)
+        thinking_shown = False
         for block in blocks:
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
             if btype == "thinking":
-                seconds = block.get("seconds")
-                label = (
-                    f"已思考({seconds}秒)"
-                    if seconds is not None and seconds != ""
-                    else "已思考"
-                )
-                self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
-                self.y += SMALL_SIZE * 1.45 + 2
+                if has_thinking and not thinking_shown:
+                    label = _thinking_label(thinking_total)
+                    self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
+                    self.y += SMALL_SIZE * 1.45 + 2
+                    thinking_shown = True
             elif btype in ("tool_call", "tool", "tool_result"):
                 label = str(block.get("label") or block.get("name") or "调用工具").strip() or "调用工具"
                 self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
