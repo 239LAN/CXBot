@@ -143,12 +143,45 @@ def resolve_font(kind: str, size: int) -> FontSpec:
     return FontSpec(font, path, size, fake, italic, False)
 
 
+def _needs_cjk_fallback(ch: str) -> bool:
+    code = ord(ch)
+    return code >= 0x2E80
+
+
+def split_font_runs(text: str, kind: str, size: int) -> list[tuple[str, FontSpec]]:
+    """等宽字体遇到中文字符时切到中文字体，避免缺字显示为方块。"""
+    spec = resolve_font(kind, size)
+    if not spec.mono or not cjk_font_path():
+        return [(text, spec)] if text else []
+    cjk_kind = "regular"
+    if "bold" in kind:
+        cjk_kind = "bold_italic" if "italic" in kind else "bold"
+    elif "italic" in kind:
+        cjk_kind = "italic"
+    fallback_spec = resolve_font(cjk_kind, size)
+    runs: list[tuple[str, FontSpec]] = []
+    buf: list[str] = []
+    use_fallback = False
+    for ch in text:
+        need = _needs_cjk_fallback(ch)
+        if buf and need != use_fallback:
+            runs.append(("".join(buf), fallback_spec if use_fallback else spec))
+            buf = []
+        buf.append(ch)
+        use_fallback = need
+    if buf:
+        runs.append(("".join(buf), fallback_spec if use_fallback else spec))
+    return runs
+
+
 def text_width(text: str, kind: str, size: int) -> float:
     if not text:
         return 0.0
-    spec = resolve_font(kind, size)
+    total = 0.0
     try:
-        return float(spec.font.getlength(text)) + spec.bold_stroke * 0.8
+        for part, spec in split_font_runs(text, kind, size):
+            total += float(spec.font.getlength(part)) + spec.bold_stroke * 0.8
+        return total
     except Exception:
         return float(len(text) * size * 0.6)
 
@@ -229,20 +262,26 @@ def draw_text(
     """绘制一段文本，返回占用宽度；支持下划线、删除线、阴影与合成斜体。"""
     if not text:
         return 0.0
-    spec = resolve_font(kind, size)
-    width = _draw_segment(
-        img, draw, x, y, text, spec, fill, shadow_color, shadow_offset
-    )
+    cursor = x
+    total_width = 0.0
+    for part, spec in split_font_runs(text, kind, size):
+        if not part:
+            continue
+        width = _draw_segment(
+            img, draw, cursor, y, part, spec, fill, shadow_color, shadow_offset
+        )
+        cursor += width
+        total_width += width
     if underline or strike:
         ascent, descent = line_metrics(kind, size)
         baseline = y + ascent
         if underline:
             uy = int(baseline + max(1, descent * 0.45))
-            draw.line((x, uy, x + width, uy), fill=fill, width=max(1, size // 18))
+            draw.line((x, uy, x + total_width, uy), fill=fill, width=max(1, size // 18))
         if strike:
             sy = int(baseline - ascent * 0.32)
-            draw.line((x, sy, x + width, sy), fill=fill, width=max(1, size // 20))
-    return width
+            draw.line((x, sy, x + total_width, sy), fill=fill, width=max(1, size // 20))
+    return total_width
 
 
 def hex_to_rgb(value: str) -> tuple[int, int, int]:
