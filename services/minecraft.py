@@ -38,6 +38,7 @@ class PingResult:
     players_online: int | None = None
     players_max: int | None = None
     srv: bool = False
+    description: object = None
 
 
 def parse_address(raw: str) -> tuple[str, int, str, bool]:
@@ -327,6 +328,7 @@ async def _ping(
             players_online=players_online,
             players_max=players_max,
             srv=used_srv,
+            description=status.get("description"),
         )
     except (OSError, asyncio.IncompleteReadError) as exc:
         raise MinecraftError("连接失败") from exc

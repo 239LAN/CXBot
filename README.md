@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.20-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.21-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -10,7 +10,8 @@
 ### 对话与回复
 
 - 私聊流式回复，群聊分条回复
-- 回复以 QQ Markdown 渲染，发送失败自动回退纯文本，`/markdown off` 关闭渲染
+- 回复发送模式分纯文本、Markdown 与图片三档，`/sendmode` 切换，默认 Markdown
+- 图片模式在每次任务结束后把用户输入、思考摘要、工具调用摘要和正文渲染成白底长图发出，正文按 Markdown 排版，思考与工具调用为灰色摘要行不可展开
 - 思考内容可开关显示，以 `[正在深度思考]` 开头，最多展示 800 字
 - 过程展示可开关，按发生顺序显示工具调用摘要，不展示执行结果
 - 任务结束后在回复末尾显示实际命中的模型名、输出 Token 数与平均每秒 Token
@@ -63,6 +64,7 @@
 - 被拉进群时 AI 自动发送自我介绍，新成员入群时发送欢迎语
 - 欢迎语可用 `/welcome off` 关闭，可用 `/welcome prompt` 写入群背景信息
 - Minecraft 服务器状态探测支持 SRV 记录，显示延迟、版本、在线人数与 MOTD
+- MOTD 可渲染成黑底图片，首行显示服务器地址与延时，第二、三行还原原版格式样式，支持单会话切换纯文本
 
 ### 额度与计费
 
@@ -85,7 +87,7 @@
 - OpenAI 兼容对话接口，支持思考模式与工具调用
 - SQLite 存储上下文，默认 `data/cxbot.db`
 - bubblewrap 隔离沙箱，systemd-run 限制资源，systemd 服务与开机自启
-- Pillow 图片处理，pypdf 文档文本提取，dnspython 解析 SRV
+- Pillow 图片处理与图片排版，中文显示依赖系统字体，推荐安装 fonts-wqy-microhei，pypdf 文档文本提取，dnspython 解析 SRV
 - aiohttp.web 网页控制台，消息与接管状态存 `data/console.json`
 - 单文件安装包脚本内嵌源码与安装脚本
 
@@ -115,14 +117,15 @@
 | `/welcome on\|off\|default` | 开 / 关新人入群欢迎语，群聊需管理员 |
 | `/welcome prompt <内容>` | 设置欢迎语提示词，插入群背景信息，群聊需管理员 |
 | `/welcome prompt clear` | 清空欢迎语提示词 |
-| `/markdown` | 查看 Markdown 渲染状态 |
-| `/markdown on\|off\|default` | 开 / 关 Markdown 渲染 |
+| `/sendmode` | 查看回复发送模式 |
+| `/sendmode text\|markdown\|image\|default` | 设置回复发送模式，群聊需管理员 |
 | `/thinking` | 查看思考强度与思考显示 |
 | `/thinking off\|low\|medium\|high\|xhigh\|max\|default` | 调整思考强度 |
 | `/thinking show on\|off\|default` | 开 / 关思考内容显示，流式与非流式均生效，群聊需管理员 |
 | `/stream` | 查看流式输出状态 |
 | `/stream on\|off\|default` | 开 / 关流式输出，仅私聊 |
 | `/motd <地址>` | 探测 Minecraft Java 服务器，支持 SRV，显示版本与在线人数 |
+| `/motd image on\|off\|default` | 设置 MOTD 以图片或纯文本显示，群聊需管理员 |
 | `/redeem <重置码>` | 使用重置码恢复额度 |
 | `/id` | 查看当前会话标识 |
 | `/gencode [数量] [天数]` | 管理员：生成重置码 |
@@ -167,7 +170,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.20-install.sh
+sudo bash cxbot-1.2.21-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：

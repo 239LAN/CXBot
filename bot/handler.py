@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from bot.api import QQBotAPI, QQBotAPIError
-from bot.commands import CommandRouter, is_command_syntax_error
+from bot.commands import CommandReply, CommandRouter, is_command_syntax_error
 from bot.events import MessageEvent, attachment_kind, split_text_with_rest
 from config import Config
 from services.admins import AdminStore
@@ -52,6 +52,7 @@ from services.context import (
 )
 from services.continuation import ContinuationStore
 from services.llm import LLMClient, LLMError, StreamState
+from services.task_image import render_task_image
 from services.webtools import FETCH_TOOL, SEARCH_TOOL, WebTools, WebToolsError
 from services.imagegen import ImageClient, ImageError, TOOL_NAME as IMAGE_TOOL_NAME
 from services.imaging import image_dimensions, prepare_image
@@ -81,6 +82,9 @@ SETTINGS_COMMANDS = {
     "/过程",
     "/stats",
     "/统计",
+    "/sendmode",
+    "/发送模式",
+    "/motd",
     "/markdown",
     "/md",
     "/渲染",
@@ -134,7 +138,7 @@ GROUP_INPUT_PREFIXES = ("_", "。")  # 群消息全部接收模式下视为输�
 WELCOME_AT_PLACEHOLDER = "{at}"
 _AT_PLACEHOLDER_RE = re.compile(r"@?\s*\{\s*at\s*\}", re.IGNORECASE)
 PLAIN_TEXT_SUFFIX = (
-    "当前会话已关闭 Markdown 渲染，回复内容尽量不使用 Markdown 格式，"
+    "当前会话为纯文本发送模式，回复内容不使用 Markdown 格式，"
     "不要使用 # 标题、** 加粗、列表符号或表格，直接用纯文本自然表达。"
 )
 FALLBACK_REPLY = "抱歉，我这边暂时出了点问题，请稍后再试～"
@@ -419,6 +423,8 @@ MODEL_COMMANDS = {
     "/渲染",
     "/thinking",
     "/思考",
+    "/sendmode",
+    "/发送模式",
     "/stream",
     "/流式",
     "/length",
@@ -755,7 +761,7 @@ class ChatHandler:
                 - len(CONTINUE_HINT)
                 - 16,
             )
-            markdown_on = await self._preferences.get(key, "markdown") != "off"
+            markdown_on = await self._send_mode(key) == "markdown"
             item = self._continuations.take(key, chunk_limit, markdown=markdown_on)
             if item is None:
                 pending = self._contexts.pending_task(key)
@@ -824,6 +830,16 @@ class ChatHandler:
             except Exception:
                 logger.exception("指令执行失败：%s", command)
                 reply = "指令执行失败，请稍后再试。"
+            if isinstance(reply, CommandReply):
+                if (
+                    event.kind == "group"
+                    and not event.mentioned
+                    and is_command_syntax_error(reply.text)
+                ):
+                    logger.info("群消息指令语法不正确，不回复：%s", command)
+                    return
+                await self._send_command_reply(event, reply)
+                return
             if (
                 event.kind == "group"
                 and not event.mentioned
@@ -930,11 +946,39 @@ class ChatHandler:
         thinking_display = (
             await self._preferences.get(key, "reasoning") == "on"
         )
-        markdown_on = await self._preferences.get(key, "markdown") != "off"
+        send_mode = await self._send_mode(key)
+        markdown_on = send_mode == "markdown"
+        image_mode = send_mode == "image"
         model_id = await self._preferences.get(key, "model")
 
         if event.kind == "c2c":
             c2c_tools = self._tool_schemas()
+            if image_mode:
+                try:
+                    await self._text_reply(
+                        event,
+                        messages,
+                        key,
+                        remaining,
+                        thinking_enabled,
+                        reasoning_effort,
+                        task_id,
+                        tools=c2c_tools,
+                        reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
+                        unlimited=unlimited,
+                        output_limit=output_limit,
+                        context_tokens=context_limit,
+                        markdown=True,
+                        progress_mode=progress_mode,
+                        thinking_display=thinking_display,
+                        run_state=state,
+                        model_id=model_id,
+                        image_mode=True,
+                    )
+                finally:
+                    if console is not None:
+                        await console.clear_live(key)
+                return
             if stream_off:
                 # 关闭流式时仍保留私有空间与发送文件工具，并预留一条文本回复
                 try:
@@ -1027,6 +1071,7 @@ class ChatHandler:
                 run_state=state,
                 fallback=FALLBACK_REPLY,
                 model_id=model_id,
+                image_mode=image_mode,
             )
         finally:
             if console is not None:
@@ -1240,13 +1285,42 @@ class ChatHandler:
             await self._preferences.get(key, "progress")
         )
         thinking_display = await self._preferences.get(key, "reasoning") == "on"
-        markdown_on = await self._preferences.get(key, "markdown") != "off"
+        send_mode = await self._send_mode(key)
+        markdown_on = send_mode == "markdown"
+        image_mode = send_mode == "image"
         model_id = await self._preferences.get(key, "model")
         self._contexts.clear_pending(key)
         console = getattr(self, "_console", None)
 
         if event.kind == "c2c":
             tools = self._tool_schemas()
+            if image_mode:
+                try:
+                    await self._text_reply(
+                        event,
+                        messages,
+                        key,
+                        remaining,
+                        thinking_enabled,
+                        reasoning_effort,
+                        task_id,
+                        tools=tools,
+                        reply_seq={"next": max(1, event.reply_seq_start), "reserve": 1},
+                        unlimited=unlimited,
+                        output_limit=remaining,
+                        context_tokens=context_limit,
+                        markdown=True,
+                        progress_mode=progress_mode,
+                        thinking_display=thinking_display,
+                        run_state=state,
+                        fallback=CONTINUE_EMPTY,
+                        model_id=model_id,
+                        image_mode=True,
+                    )
+                finally:
+                    if console is not None:
+                        await console.clear_live(key)
+                return
             stream_off = await self._preferences.get(key, "stream") == "off"
             if stream_off:
                 try:
@@ -1339,10 +1413,62 @@ class ChatHandler:
                 run_state=state,
                 fallback=CONTINUE_EMPTY,
                 model_id=model_id,
+                image_mode=image_mode,
             )
         finally:
             if console is not None:
                 await console.clear_live(key)
+
+    async def _send_command_reply(self, event: MessageEvent, reply: CommandReply) -> None:
+        """发送指令返回的图片附件，失败时回退文本。"""
+        if reply.image_data and reply.image_name:
+            try:
+                file_info = await self._upload_media(
+                    event, reply.image_name, reply.image_data, file_type=1
+                )
+                seq = max(1, event.reply_seq_start)
+                await self._send_media(event, file_info, seq)
+                console = getattr(self, "_console", None)
+                if console is not None:
+                    await console.record_outbound(event, "[图片：" + reply.image_name + "]")
+                return
+            except Exception:
+                logger.exception("指令图片发送失败，回退文本：%s", event.msg_id)
+        await self._reply(event, reply.text or "指令执行失败，请稍后再试。")
+
+    async def _send_task_image(
+        self, event: MessageEvent, key: str, task_id: str, seq: int
+    ) -> bool:
+        """把本任务的控制台块渲染成白底长图并发送，失败返回 False。"""
+        if not task_id:
+            return False
+        rows = self._contexts.load_full(key)
+        task_rows = [
+            item
+            for item in rows
+            if str(item.get("task_id") or "") == str(task_id)
+        ]
+        if not task_rows:
+            return False
+        rendered = ManualConsole._render_context_messages(task_rows)
+        if not rendered:
+            return False
+        data = await asyncio.to_thread(render_task_image, rendered)
+        if not data:
+            return False
+        if event.kind == "group" and len(data) > DIRECT_UPLOAD_MAX_BYTES:
+            logger.warning("任务图片超过群聊直传上限：%s 字节", len(data))
+            return False
+        safe_task = "".join(
+            ch if ch.isalnum() or ch in "-_" else "_" for ch in str(task_id)
+        )[:40]
+        file_name = "reply-%s.png" % (safe_task or "task")
+        file_info = await self._upload_media(event, file_name, data, file_type=1)
+        await self._send_media(event, file_info, seq)
+        console = getattr(self, "_console", None)
+        if console is not None:
+            await console.record_outbound(event, "[任务图片回复]")
+        return True
 
     async def _download_attachment(
         self, url: str, max_bytes: int
@@ -2601,7 +2727,10 @@ class ChatHandler:
             event.group_role = await self._api.group_member_role(
                 event.group_openid or "", event.user_openid
             )
-        return await self._commands.route(event, text)
+        reply = await self._commands.route(event, text)
+        if isinstance(reply, CommandReply):
+            return reply.text
+        return reply
 
     async def _save_attachment(self, event: MessageEvent, arguments: str) -> str:
         """把当前消息中的附件完整下载并保存到私有空间。
@@ -3091,6 +3220,16 @@ class ChatHandler:
         """管理员工具轮次不限；普通用户受 MAX_TOOL_ROUNDS 限制。"""
         return None if unlimited else MAX_TOOL_ROUNDS
 
+    async def _send_mode(self, key: str) -> str:
+        """当前会话的发送模式：sendmode 优先，旧 markdown 偏好兜底。"""
+        value = await self._preferences.get(key, "sendmode")
+        if value in ("text", "markdown", "image"):
+            return value
+        legacy = await self._preferences.get(key, "markdown")
+        if legacy == "off":
+            return "text"
+        return "markdown"
+
     async def _stats_enabled(self, key: str) -> bool:
         """任务统计是否开启：会话偏好优先，未设置时跟随配置。"""
         value = await self._preferences.get(key, "stats")
@@ -3136,8 +3275,9 @@ class ChatHandler:
         thinking_display: bool = False,
         fallback: str = FALLBACK_REPLY,
         model_id: str | None = None,
+        image_mode: bool = False,
     ) -> None:
-        """群聊与流式兜底：非流式回复，支持工具调用。"""
+        """群聊与流式兜底：非流式回复，支持工具调用；image_mode 时改发任务图片。"""
         working = list(messages)
         image_sink: list[tuple[str, str]] = []
         console = getattr(self, "_console", None)
@@ -3147,7 +3287,7 @@ class ChatHandler:
             )
         limit = output_limit or self._default_output_tokens()
         tool_schemas = self._tool_schemas() if tools is None else tools
-        system_suffix = "" if markdown else PLAIN_TEXT_SUFFIX
+        system_suffix = "" if (markdown or image_mode) else PLAIN_TEXT_SUFFIX
         answer = ""
         started_at = time.monotonic()
         progress = ProgressTracker()
@@ -3466,6 +3606,18 @@ class ChatHandler:
         seq = reply_seq["next"] if reply_seq else 1
         if run_state is not None:
             run_state.next_seq = max(run_state.next_seq, seq)
+        if image_mode:
+            sent_image = False
+            try:
+                sent_image = await self._send_task_image(event, key, task_id, seq)
+            except Exception:
+                logger.exception("任务图片发送失败，回退文本：%s", key)
+            if sent_image:
+                if reply_seq is not None:
+                    reply_seq["next"] = max(reply_seq["next"], seq + 1)
+                if run_state is not None:
+                    run_state.next_seq = max(run_state.next_seq, seq + 1)
+                return
         sent, rest = await self._reply(
             event,
             reply_text,

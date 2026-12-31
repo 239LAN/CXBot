@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime
 
 from bot import __author__, __version__
@@ -10,6 +11,7 @@ from bot.events import MessageEvent
 from config import Config
 from services.admins import AdminStore, normalize_identifier
 from services.blocklist import BlockStore
+from services.motd_image import render_motd_image
 from services.minecraft import MinecraftError, ping_server
 from services.preferences import PreferenceStore
 from services.llm_formats import clamp_effort, model_levels, supported_levels
@@ -49,6 +51,25 @@ STATS_VALUES = {
     "开启": "on",
 }
 
+SEND_MODE_VALUES = {
+    "text": "text",
+    "纯文本": "text",
+    "markdown": "markdown",
+    "md": "markdown",
+    "image": "image",
+    "图片": "image",
+    "default": None,
+    "默认": None,
+}
+SEND_MODE_LABELS = {"text": "纯文本", "markdown": "Markdown", "image": "图片"}
+MOTD_IMAGE_VALUES = {
+    "on": "on",
+    "开启": "on",
+    "off": "off",
+    "关闭": "off",
+    "default": None,
+    "默认": None,
+}
 GROUP_SETTINGS_DENIED = "只有群主、群管理员或 Bot 管理员可以修改本群设置。"
 UNKNOWN_COMMAND_REPLY = "未知指令。发送 /help 查看可用指令。"
 
@@ -88,11 +109,12 @@ HELP_COMMON = """基础：
 /continue — 继续发送被截断的内容
 /cancel — 取消当前会话正在进行的任务
 /redeem <重置码> — 使用重置码恢复额度
-/motd <地址> — 查询 Minecraft Java 服务器状态"""
+/motd <地址> — 查询 Minecraft Java 服务器状态
+/motd image on|off|default — 设置 MOTD 以图片或文字显示"""
 
 HELP_SETTINGS = """对话设置：
-/markdown — 查看 Markdown 渲染状态
-/markdown on|off|default — 开启或关闭 Markdown 渲染
+/sendmode — 查看回复发送模式
+/sendmode text|markdown|image|default — 设置回复发送模式，text 为纯文本，markdown 为 QQ 渲染，image 为任务图片
 /thinking — 查看思考强度与思考显示
 /thinking off|low|medium|high|xhigh|max|default — 设置思考强度
 /thinking show on|off|default — 开启或关闭思考内容显示
@@ -140,6 +162,15 @@ def help_text(*, group: bool, admin: bool) -> str:
     if admin:
         parts.append(HELP_ADMIN)
     return "\n\n".join(parts)
+
+
+@dataclass
+class CommandReply:
+    """指令可以直接返回图片附件，文本字段作为图片说明和失败时的兜底。"""
+
+    text: str = ""
+    image_name: str = ""
+    image_data: bytes = b""
 
 
 class CommandRouter:
@@ -191,6 +222,8 @@ class CommandRouter:
             return await self._length_reply(event, args)
         if command in ("/context", "/上下文"):
             return await self._context_reply(event, args)
+        if command in ("/sendmode", "/发送模式"):
+            return await self._sendmode_reply(event, args)
         if command in ("/markdown", "/md", "/渲染"):
             return await self._markdown_reply(event, args)
         if command in ("/model", "/模型", "/切换模型"):
@@ -210,7 +243,7 @@ class CommandRouter:
         if command in ("/update", "/更新"):
             return await self._update_reply(event)
         if command == "/motd":
-            return await self._motd_reply(args)
+            return await self._motd_reply(event, args)
         if command in ("/redeem", "/兑换", "/重置码"):
             return await self._redeem_reply(event, args)
         if command == "/id":
@@ -225,7 +258,7 @@ class CommandRouter:
 
     async def _about_reply(self, event: MessageEvent) -> str:
         scope = event.context_key
-        markdown = await self._preferences.get(scope, "markdown") != "off"
+        send_mode = await self._effective_send_mode(scope)
         thinking = await self._preferences.get(scope, "thinking")
         progress = await self._preferences.get(scope, "progress")
         stats = await self._preferences.get(scope, "stats")
@@ -250,7 +283,7 @@ class CommandRouter:
             "新一代 QQ 机器人 AI 助手",
             "",
             "当前设置",
-            f"Markdown　{'开启' if markdown else '关闭'}",
+            f"发送模式　{SEND_MODE_LABELS.get(send_mode, send_mode)}",
             f"流式输出　{stream_label}",
             f"过程显示　{progress_label}",
             f"任务统计　{self._stats_label(stats)}",
@@ -606,26 +639,63 @@ class CommandRouter:
 
         return "用法：/welcome on|off|default，或 /welcome prompt <提示词>。"
 
+    async def _effective_send_mode(self, scope: str) -> str:
+        value = await self._preferences.get(scope, "sendmode")
+        if value in ("text", "markdown", "image"):
+            return value
+        legacy = await self._preferences.get(scope, "markdown")
+        if legacy == "off":
+            return "text"
+        return "markdown"
+
+    async def _sendmode_reply(
+        self, event: MessageEvent, args: list[str]
+    ) -> str:
+        scope = event.context_key
+        current = await self._preferences.get(scope, "sendmode")
+        mode = await self._effective_send_mode(scope)
+        if not args:
+            suffix = "（默认）" if current is None else ""
+            return (
+                f"发送模式：{SEND_MODE_LABELS.get(mode, mode)}{suffix}\n"
+                "可设为 text / markdown / image"
+            )
+        value = args[0].lower()
+        if value not in SEND_MODE_VALUES:
+            return "用法：/sendmode text|markdown|image|default"
+        if not self._can_change_settings(event):
+            return GROUP_SETTINGS_DENIED
+        stored = SEND_MODE_VALUES[value]
+        await self._preferences.set(scope, "sendmode", stored)
+        await self._preferences.set(scope, "markdown", None)
+        if stored is None:
+            return "已恢复默认发送模式：Markdown。"
+        if stored == "text":
+            return "发送模式已设为纯文本：不渲染 Markdown，系统提示词会要求不使用 Markdown。"
+        if stored == "image":
+            return "发送模式已设为图片：任务完成后渲染为图片发送。"
+        return "发送模式已设为 Markdown：回复按 QQ Markdown 渲染。"
+
     async def _markdown_reply(
         self, event: MessageEvent, args: list[str]
     ) -> str:
         scope = event.context_key
-        current = await self._preferences.get(scope, "markdown")
-        enabled = current != "off"
+        mode = await self._effective_send_mode(scope)
         if not args:
-            suffix = "（默认）" if current is None else ""
-            return f"Markdown 渲染：{'开启' if enabled else '关闭'}{suffix}"
+            return f"发送模式：{SEND_MODE_LABELS.get(mode, mode)}（/markdown 已合并到 /sendmode）"
         value = args[0].lower()
         if value not in ("on", "off", "default"):
             return "用法：/markdown on|off|default"
         if not self._can_change_settings(event):
             return GROUP_SETTINGS_DENIED
-        await self._preferences.set(
-            scope, "markdown", "off" if value == "off" else None
-        )
+        stored = "markdown" if value == "on" else ("text" if value == "off" else None)
+        await self._preferences.set(scope, "sendmode", stored)
+        await self._preferences.set(scope, "markdown", None)
         if value == "off":
-            return "已关闭 Markdown 渲染，之后的回复将使用纯文本。"
-        return "已开启 Markdown 渲染。"
+            return "发送模式已设为纯文本：不渲染 Markdown。"
+        if value == "on":
+            return "发送模式已设为 Markdown。"
+        return "已恢复默认发送模式：Markdown。"
 
     async def _stream_setting_reply(
         self, event: MessageEvent, args: list[str]
@@ -647,14 +717,8 @@ class CommandRouter:
         await self._preferences.set(scope, "stream", "off" if value == "off" else None)
         return f"流式输出已{'关闭' if value == 'off' else '开启'}。"
 
-    async def _motd_reply(self, args: list[str]) -> str:
-        if not args:
-            return "用法：/motd <地址>，例如 /motd mc.hypixel.net"
-        try:
-            result = await ping_server(args[0])
-        except MinecraftError as exc:
-            return f"查服失败：{exc}"
-
+    @staticmethod
+    def _motd_text(result) -> str:
         lines = [f"{result.address}  {result.ping_ms}ms"]
         meta: list[str] = []
         if result.version:
@@ -668,6 +732,50 @@ class CommandRouter:
             lines.append("  ".join(meta))
         lines.append(result.motd or "(无 MOTD)")
         return "\n".join(lines)
+
+    async def _motd_reply(self, event: MessageEvent, args: list[str]) -> object:
+        scope = event.context_key
+        if not args:
+            return "用法：/motd <地址>，例如 /motd mc.hypixel.net；/motd image on|off|default"
+        if args[0].lower() in ("image", "图片"):
+            current = await self._preferences.get(scope, "motd_image")
+            enabled = current != "off"
+            if len(args) == 1:
+                suffix = "（默认）" if current is None else ""
+                return f"MOTD 图片显示：{'开启' if enabled else '关闭'}{suffix}\n可设为 on / off"
+            value = args[1].lower()
+            if value not in MOTD_IMAGE_VALUES:
+                return "用法：/motd image on|off|default"
+            if not self._can_change_settings(event):
+                return GROUP_SETTINGS_DENIED
+            stored = MOTD_IMAGE_VALUES[value]
+            await self._preferences.set(scope, "motd_image", stored)
+            if stored == "off":
+                return "MOTD 图片已关闭，之后使用纯文本显示。"
+            if stored == "on":
+                return "MOTD 图片已开启。"
+            return "MOTD 图片已恢复默认：开启。"
+        address = args[0]
+        try:
+            result = await ping_server(address)
+        except MinecraftError as exc:
+            return f"查服失败：{exc}"
+        text = self._motd_text(result)
+        current = await self._preferences.get(scope, "motd_image")
+        if current == "off":
+            return text
+        try:
+            data = await asyncio.to_thread(render_motd_image, result)
+        except Exception:
+            return text
+        if not data:
+            return text
+        safe = "".join(
+            ch if ch.isalnum() or ch in ".-_" else "_" for ch in address
+        )[:48] or "server"
+        return CommandReply(
+            text=text, image_name=f"motd-{safe}.png", image_data=data
+        )
 
     async def _redeem_reply(self, event: MessageEvent, args: list[str]) -> str:
         if not args:
