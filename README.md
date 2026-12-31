@@ -1,7 +1,7 @@
 # CXBot
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.25-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.2.26-blue.svg)](#)
 
 运行在 QQ 上的智能助手：接入 QQ Bot API v2 与 OpenAI 兼容的对话模型，默认使用 DeepSeek 官方接口，支持流式消息、上下文管理、工具调用、文件空间与积分额度。
 
@@ -87,7 +87,7 @@
 - OpenAI 兼容对话接口，支持思考模式与工具调用
 - SQLite 存储上下文，默认 `data/cxbot.db`
 - bubblewrap 隔离沙箱，systemd-run 限制资源，systemd 服务与开机自启
-- Pillow 图片处理与图片排版，中文显示优先使用微软雅黑字体，找不到时回退系统其他中文字体，pypdf 文档文本提取，dnspython 解析 SRV
+- Pillow 图片处理与图片排版，中文显示优先使用微软雅黑字体，找不到时回退系统其他中文字体，Emoji 回退到 Noto Emoji 字体，pypdf 文档文本提取，dnspython 解析 SRV
 - aiohttp.web 网页控制台，消息与接管状态存 `data/console.json`
 - 单文件安装包脚本内嵌源码与安装脚本
 
@@ -170,7 +170,7 @@
 从 [Releases](https://github.com/239LAN/CXBot/releases/latest) 下载 `cxbot-<版本>-install.sh`，它是内嵌源码的单文件安装包，会创建虚拟环境、安装依赖、写入 systemd 服务并设置开机自启与崩溃重启：
 
 ```bash
-sudo bash cxbot-1.2.25-install.sh
+sudo bash cxbot-1.2.26-install.sh
 ```
 
 安装后编辑 `/opt/cxbot/config.yml`，并把密钥写进 `/etc/cxbot/env`，权限 600，再执行：

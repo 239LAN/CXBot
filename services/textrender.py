@@ -25,6 +25,11 @@ _CJK_CANDIDATES = (
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/truetype/arphic/uming.ttc",
 )
+_EMOJI_CANDIDATES = (
+    "/usr/share/fonts/truetype/emoji/NotoEmoji-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+)
 _CJK_BOLD_CANDIDATES = (
     "/usr/share/fonts/truetype/msyh/msyhbd.ttc",
     "/usr/share/fonts/truetype/msyh/msyhbd.ttf",
@@ -66,6 +71,10 @@ def _first_existing(paths: tuple[str, ...], env: str = "") -> str:
 
 def cjk_font_path() -> str:
     return _first_existing(_CJK_CANDIDATES, "CXBOT_CJK_FONT")
+
+
+def emoji_font_path() -> str:
+    return _first_existing(_EMOJI_CANDIDATES, "CXBOT_EMOJI_FONT")
 
 
 def regular_font_path() -> str:
@@ -128,6 +137,11 @@ def resolve_font(kind: str, size: int) -> FontSpec:
     italic = "italic" in kind
     mono = kind.startswith("mono")
     size = max(8, int(size))
+    if kind == "emoji":
+        path = emoji_font_path()
+        if path:
+            return FontSpec(_load_font(path, size), path, size, 0, False, False)
+        kind = "regular"
     if mono:
         if italic and mono_italic_exists():
             path = _first_existing(_MONO_ITALIC_CANDIDATES)
@@ -148,29 +162,59 @@ def _needs_cjk_fallback(ch: str) -> bool:
     return code >= 0x2E80
 
 
+def _is_emoji_code(code: int) -> bool:
+    return (
+        0x1F000 <= code <= 0x1FAFF
+        or 0x2600 <= code <= 0x27BF
+        or 0x2300 <= code <= 0x23FF
+        or 0x2B00 <= code <= 0x2BFF
+        or 0x1F1E6 <= code <= 0x1F1FF
+        or code in (0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139)
+    )
+
+
+def _is_emoji_extend(code: int) -> bool:
+    return (
+        code in (0xFE0E, 0xFE0F, 0x200D, 0x20E3)
+        or 0x1F3FB <= code <= 0x1F3FF
+        or 0xE0020 <= code <= 0xE007F
+    )
+
+
 def split_font_runs(text: str, kind: str, size: int) -> list[tuple[str, FontSpec]]:
-    """等宽字体遇到中文字符时切到中文字体，避免缺字显示为方块。"""
+    """等宽字体遇到中文、普通字体遇到 Emoji 时切换到对应字体。"""
     spec = resolve_font(kind, size)
-    if not spec.mono or not cjk_font_path():
+    cjk_fallback_spec = None
+    if spec.mono and cjk_font_path():
+        cjk_kind = "regular"
+        if "bold" in kind:
+            cjk_kind = "bold_italic" if "italic" in kind else "bold"
+        elif "italic" in kind:
+            cjk_kind = "italic"
+        cjk_fallback_spec = resolve_font(cjk_kind, size)
+    emoji_spec = None
+    if kind != "emoji" and emoji_font_path():
+        emoji_spec = resolve_font("emoji", size)
+    if cjk_fallback_spec is None and emoji_spec is None:
         return [(text, spec)] if text else []
-    cjk_kind = "regular"
-    if "bold" in kind:
-        cjk_kind = "bold_italic" if "italic" in kind else "bold"
-    elif "italic" in kind:
-        cjk_kind = "italic"
-    fallback_spec = resolve_font(cjk_kind, size)
     runs: list[tuple[str, FontSpec]] = []
     buf: list[str] = []
-    use_fallback = False
+    current = None
     for ch in text:
-        need = _needs_cjk_fallback(ch)
-        if buf and need != use_fallback:
-            runs.append(("".join(buf), fallback_spec if use_fallback else spec))
+        code = ord(ch)
+        if emoji_spec is not None and (_is_emoji_code(code) or _is_emoji_extend(code)):
+            chosen = emoji_spec
+        elif cjk_fallback_spec is not None and code >= 0x2E80:
+            chosen = cjk_fallback_spec
+        else:
+            chosen = spec
+        if current is not chosen and buf:
+            runs.append(("".join(buf), current))
             buf = []
+        current = chosen
         buf.append(ch)
-        use_fallback = need
     if buf:
-        runs.append(("".join(buf), fallback_spec if use_fallback else spec))
+        runs.append(("".join(buf), current))
     return runs
 
 
