@@ -12,6 +12,11 @@ from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFont
 
 _CJK_CANDIDATES = (
+    "/usr/share/fonts/truetype/msyh/msyh.ttc",
+    "/usr/share/fonts/truetype/msyh/msyh.ttf",
+    "/usr/share/fonts/truetype/msttcorefonts/msyh.ttc",
+    "/usr/local/share/fonts/msyh.ttc",
+    "/usr/share/fonts/msyh.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -19,6 +24,13 @@ _CJK_CANDIDATES = (
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/truetype/arphic/uming.ttc",
+)
+_CJK_BOLD_CANDIDATES = (
+    "/usr/share/fonts/truetype/msyh/msyhbd.ttc",
+    "/usr/share/fonts/truetype/msyh/msyhbd.ttf",
+    "/usr/share/fonts/truetype/msttcorefonts/msyhbd.ttc",
+    "/usr/local/share/fonts/msyhbd.ttc",
+    "/usr/share/fonts/msyhbd.ttc",
 )
 _REGULAR_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -61,10 +73,16 @@ def regular_font_path() -> str:
 
 
 def bold_font_path() -> str:
-    if not cjk_font_path():
-        found = _first_existing(_BOLD_CANDIDATES)
-        if found:
-            return found
+    cjk = cjk_font_path()
+    if cjk:
+        if "msyh" in os.path.basename(cjk).lower():
+            found = _first_existing(_CJK_BOLD_CANDIDATES)
+            if found:
+                return found
+        return cjk
+    found = _first_existing(_BOLD_CANDIDATES)
+    if found:
+        return found
     return regular_font_path()
 
 

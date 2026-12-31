@@ -3292,6 +3292,8 @@ class ChatHandler:
     ) -> None:
         """群聊与流式兜底：非流式回复，支持工具调用；image_mode 时改发任务图片。"""
         working = list(messages)
+        if image_mode:
+            markdown = True
         image_sink: list[tuple[str, str]] = []
         console = getattr(self, "_console", None)
         if console is not None:
