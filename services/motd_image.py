@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, replace
 
 from PIL import Image, ImageDraw
@@ -342,6 +343,7 @@ def _wrap_runs(runs: list[Run], max_width: int, size: int) -> list[list[Run]]:
 
 def render_motd_image(result) -> bytes:
     """把探测结果渲染成黑底 MOTD 图片。"""
+    started = time.perf_counter()
     runs = parse_motd(getattr(result, "description", None), getattr(result, "motd", ""))
     if not runs:
         runs = [Run(getattr(result, "motd", "") or "(无 MOTD)", Style())]
@@ -362,7 +364,9 @@ def render_motd_image(result) -> bytes:
 
     ascent, descent = line_metrics("regular", MOTD_SIZE)
     line_h = ascent + descent + 10
-    height = PAD_Y + header_h + 16 + max(1, len(lines)) * line_h + PAD_Y - 10
+    footer_size = 16
+    footer_top = PAD_Y + header_h + 16 + max(1, len(lines)) * line_h + 10
+    height = footer_top + footer_size + 24
     image = Image.new("RGB", (WIDTH, height), "#000000")
     draw = ImageDraw.Draw(image)
 
@@ -406,6 +410,20 @@ def render_motd_image(result) -> bytes:
             )
             x += text_width(text, kind, MOTD_SIZE)
         y += line_h
+
+    elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+    footer = "渲染用时%dms" % max(0, elapsed_ms)
+    footer_w = text_width(footer, "regular", footer_size)
+    draw_text(
+        image,
+        draw,
+        (WIDTH - footer_w) / 2,
+        footer_top,
+        footer,
+        "regular",
+        footer_size,
+        "#8A919F",
+    )
 
     writer = StreamingPng(WIDTH, height)
     writer.write_band(image)

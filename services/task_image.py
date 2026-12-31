@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import time
 
 from PIL import Image, ImageDraw
 
@@ -566,8 +567,16 @@ def _choose_bands(layout: Layout, total_h: int) -> list[tuple[int, int]]:
     return bands or [(0, total_h)]
 
 
+FOOTER_SIZE = 22
+FOOTER_GAP = 18
+FOOTER_H = 34
+FOOTER_BOTTOM = 20
+
+
 def _render_layout_bytes(layout: Layout, width: int) -> bytes:
-    total_h = max(1, int(layout.y + PAD_Y))
+    started = time.perf_counter()
+    total_h = max(1, int(layout.y + FOOTER_GAP + FOOTER_H + FOOTER_BOTTOM))
+    footer_top = total_h - FOOTER_BOTTOM - FOOTER_H
     writer = StreamingPng(width, total_h)
     for start, end in _choose_bands(layout, total_h):
         band_h = max(1, end - start)
@@ -613,6 +622,20 @@ def _render_layout_bytes(layout: Layout, width: int) -> bytes:
                 item["color"],
                 underline=item["underline"],
                 strike=item["strike"],
+            )
+        if end == total_h:
+            elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+            footer = "渲染用时%dms" % max(0, elapsed_ms)
+            footer_w = text_width(footer, "regular", FOOTER_SIZE)
+            draw_text(
+                image,
+                draw,
+                (width - footer_w) / 2,
+                footer_top - start,
+                footer,
+                "regular",
+                FOOTER_SIZE,
+                MUTED,
             )
         writer.write_band(image)
     return writer.finish()
