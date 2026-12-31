@@ -17,6 +17,7 @@ except ImportError:  # 未安装 dnspython 时跳过 SRV 查询
     dns = None
 
 DEFAULT_PORT = 25565
+PROTOCOL_VERSION = 772
 DEFAULT_TIMEOUT = 8.0
 SRV_TIMEOUT = 3.0
 MAX_ADDRESS_LENGTH = 200
@@ -274,7 +275,7 @@ async def _ping(
     try:
         reader, writer = await asyncio.open_connection(target_ip, connect_port)
         handshake = (
-            _pack_varint(0)
+            _pack_varint(PROTOCOL_VERSION)
             + _pack_string(host)
             + struct.pack(">H", connect_port)
             + _pack_varint(1)

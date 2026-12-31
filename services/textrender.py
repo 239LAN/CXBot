@@ -181,33 +181,63 @@ def _is_emoji_extend(code: int) -> bool:
     )
 
 
+@lru_cache(maxsize=8192)
+def _has_glyph_cached(path: str, size: int, ch: str) -> bool:
+    font = _load_font(path, size)
+    try:
+        notdef = bytes(font.getmask("\U0010FFFF"))
+        return bytes(font.getmask(ch)) != notdef
+    except Exception:
+        return False
+
+
+def _has_glyph(spec: FontSpec, ch: str) -> bool:
+    return _has_glyph_cached(spec.path, spec.size, ch)
+
+
 def split_font_runs(text: str, kind: str, size: int) -> list[tuple[str, FontSpec]]:
-    """等宽字体遇到中文、普通字体遇到 Emoji 时切换到对应字体。"""
+    """按字符选择能显示字形的字体，中文与 Emoji 回退对应字体，无法渲染的字符直接剔除。"""
     spec = resolve_font(kind, size)
     cjk_fallback_spec = None
-    if spec.mono and cjk_font_path():
-        cjk_kind = "regular"
-        if "bold" in kind:
-            cjk_kind = "bold_italic" if "italic" in kind else "bold"
-        elif "italic" in kind:
-            cjk_kind = "italic"
-        cjk_fallback_spec = resolve_font(cjk_kind, size)
+    mono_fallback_spec = None
+    if spec.mono:
+        if cjk_font_path():
+            cjk_kind = "regular"
+            if "bold" in kind:
+                cjk_kind = "bold_italic" if "italic" in kind else "bold"
+            elif "italic" in kind:
+                cjk_kind = "italic"
+            cjk_fallback_spec = resolve_font(cjk_kind, size)
+    else:
+        mono_fallback_spec = resolve_font("mono", size)
     emoji_spec = None
     if kind != "emoji" and emoji_font_path():
         emoji_spec = resolve_font("emoji", size)
-    if cjk_fallback_spec is None and emoji_spec is None:
-        return [(text, spec)] if text else []
+    candidates = [spec]
+    for extra in (cjk_fallback_spec, emoji_spec, mono_fallback_spec):
+        if extra is not None and extra not in candidates:
+            candidates.append(extra)
     runs: list[tuple[str, FontSpec]] = []
     buf: list[str] = []
     current = None
     for ch in text:
         code = ord(ch)
-        if emoji_spec is not None and (_is_emoji_code(code) or _is_emoji_extend(code)):
-            chosen = emoji_spec
-        elif cjk_fallback_spec is not None and code >= 0x2E80:
-            chosen = cjk_fallback_spec
-        else:
+        if ch.isspace():
             chosen = spec
+        else:
+            if emoji_spec is not None and (_is_emoji_code(code) or _is_emoji_extend(code)):
+                order = [emoji_spec, spec, cjk_fallback_spec, mono_fallback_spec]
+            elif cjk_fallback_spec is not None and code >= 0x2E80:
+                order = [cjk_fallback_spec, spec, emoji_spec, mono_fallback_spec]
+            else:
+                order = [spec, cjk_fallback_spec, emoji_spec, mono_fallback_spec]
+            chosen = None
+            for candidate in order:
+                if candidate is not None and _has_glyph(candidate, ch):
+                    chosen = candidate
+                    break
+            if chosen is None:
+                continue
         if current is not chosen and buf:
             runs.append(("".join(buf), current))
             buf = []
