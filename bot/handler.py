@@ -52,7 +52,7 @@ from services.context import (
 )
 from services.continuation import ContinuationStore
 from services.llm import LLMClient, LLMError, StreamState
-from services.task_image import render_task_image
+from services.task_image import render_blocks_image
 from services.webtools import FETCH_TOOL, SEARCH_TOOL, WebTools, WebToolsError
 from services.imagegen import ImageClient, ImageError, TOOL_NAME as IMAGE_TOOL_NAME
 from services.imaging import image_dimensions, prepare_image
@@ -1451,9 +1451,22 @@ class ChatHandler:
         if not task_rows:
             return False
         rendered = ManualConsole._render_context_messages(task_rows)
-        if not rendered:
+        blocks: list[dict] = []
+        for message in rendered:
+            if message.get("dir") == "in":
+                continue
+            for block in message.get("blocks") or []:
+                if isinstance(block, dict) and block.get("type") in (
+                    "thinking",
+                    "tool_call",
+                    "tool",
+                    "tool_result",
+                    "text",
+                ):
+                    blocks.append(block)
+        if not blocks:
             return False
-        data = await asyncio.to_thread(render_task_image, rendered)
+        data = await asyncio.to_thread(render_blocks_image, blocks)
         if not data:
             return False
         if event.kind == "group" and len(data) > DIRECT_UPLOAD_MAX_BYTES:

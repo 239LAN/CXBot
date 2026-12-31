@@ -460,6 +460,37 @@ class Layout:
                             self.render_markdown(parse_markdown(text))
             self.y += 22
 
+    def render_blocks(self, blocks: list[dict]) -> None:
+        """只画思考摘要、工具调用摘要与 Markdown 正文，不含用户输入与消息头。"""
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "thinking":
+                seconds = block.get("seconds")
+                label = (
+                    f"已思考({seconds}秒)"
+                    if seconds is not None and seconds != ""
+                    else "已思考"
+                )
+                self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
+                self.y += SMALL_SIZE * 1.45 + 2
+            elif btype in ("tool_call", "tool", "tool_result"):
+                label = str(block.get("label") or block.get("name") or "调用工具").strip() or "调用工具"
+                self.add_text(PAD_X, self.y, label, "regular", SMALL_SIZE, MUTED, height=SMALL_SIZE * 1.45)
+                self.y += SMALL_SIZE * 1.45 + 2
+            elif btype == "text":
+                text = str(block.get("text") or "")
+                if text.strip():
+                    self.render_markdown(parse_markdown(text))
+                else:
+                    self.y += 4
+            else:
+                text = str(block.get("text") or "")
+                if text.strip():
+                    self.render_markdown(parse_markdown(text))
+        self.y += 10
+
     def _render_user_bubble(self, text: str) -> None:
         max_bubble = int(self.content_w * 0.72)
         inner_max = max_bubble - 36
@@ -535,10 +566,7 @@ def _choose_bands(layout: Layout, total_h: int) -> list[tuple[int, int]]:
     return bands or [(0, total_h)]
 
 
-def render_task_image(messages: list[dict], *, width: int = WIDTH) -> bytes:
-    """把一次任务的控制台消息块渲染成单张白底长图。"""
-    layout = Layout(width)
-    layout.render_messages(messages)
+def _render_layout_bytes(layout: Layout, width: int) -> bytes:
     total_h = max(1, int(layout.y + PAD_Y))
     writer = StreamingPng(width, total_h)
     for start, end in _choose_bands(layout, total_h):
@@ -588,3 +616,17 @@ def render_task_image(messages: list[dict], *, width: int = WIDTH) -> bytes:
             )
         writer.write_band(image)
     return writer.finish()
+
+
+def render_task_image(messages: list[dict], *, width: int = WIDTH) -> bytes:
+    """把一次任务的控制台消息块渲染成单张白底长图。"""
+    layout = Layout(width)
+    layout.render_messages(messages)
+    return _render_layout_bytes(layout, width)
+
+
+def render_blocks_image(blocks: list[dict], *, width: int = WIDTH) -> bytes:
+    """只渲染思考摘要、工具调用摘要与 Markdown 正文的单张长图。"""
+    layout = Layout(width)
+    layout.render_blocks(blocks)
+    return _render_layout_bytes(layout, width)
