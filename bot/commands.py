@@ -117,7 +117,8 @@ HELP_COMMON = """基础：
 /quota — 查看剩余额度
 /quota detail — 查看各周期已用额度与上限
 /workspace — 查看当前会话的空间占用
-/reset — 清空当前对话上下文
+/reset — 恢复当前会话所有设置为默认
+/clear — 清空当前对话上下文
 /continue — 继续发送被截断的内容
 /cancel — 取消当前会话正在进行的任务
 /redeem <重置码> — 使用重置码恢复额度

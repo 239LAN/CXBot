@@ -33,6 +33,13 @@ class PreferenceStore:
                 entry[key] = value
             self._save()
 
+    async def clear(self, scope: str) -> bool:
+        async with self._lock:
+            removed = self._data.pop(scope, None) is not None
+            if removed:
+                self._save()
+            return removed
+
     def _load(self) -> dict:
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))

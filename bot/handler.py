@@ -78,7 +78,8 @@ ATTACHMENT_CHUNK_BYTES = 64 * 1024
 MAX_ATTACHMENT_DOWNLOAD_BYTES = 100 * 1024 * 1024
 MAX_TOOL_LIVE_CHARS = 20000  # 命令输出在控制台实时显示的最大字符数
 
-RESET_COMMANDS = {"/reset", "/clear", "重置上下文", "清空上下文"}
+RESET_SETTINGS_COMMANDS = {"/reset"}
+CLEAR_CONTEXT_COMMANDS = {"/clear", "重置上下文", "清空上下文"}
 CANCEL_COMMANDS = {"/cancel", "/c", "/stop"}
 SETTINGS_COMMANDS = {
     "/progress",
@@ -907,7 +908,31 @@ class ChatHandler:
             return
 
         reset_parts = text.split()
-        if reset_parts and reset_parts[0].lower() in RESET_COMMANDS:
+        if reset_parts and reset_parts[0].lower() in RESET_SETTINGS_COMMANDS:
+            target = key
+            if len(reset_parts) > 1 and self._admins.is_admin(event.user_openid):
+                raw = reset_parts[1].strip()
+                if raw:
+                    target = raw if ":" in raw else f"group:{raw}"
+            if target == key:
+                if event.kind == "group" and not event.group_role:
+                    event.group_role = await self._api.group_member_role(
+                        event.group_openid or "", event.user_openid
+                    )
+                if not self._commands._can_change_settings(event):
+                    await self._reply(
+                        event, "只有群主、群管理员或 Bot 管理员可以恢复本群设置。"
+                    )
+                    return
+            await self._preferences.clear(target)
+            logger.info("恢复默认设置：%s", target)
+            if target == key:
+                await self._reply(event, "已恢复当前会话所有设置为默认。")
+            else:
+                await self._reply(event, f"已恢复会话默认设置：{target}")
+            return
+
+        if reset_parts and reset_parts[0].lower() in CLEAR_CONTEXT_COMMANDS:
             target = key
             if len(reset_parts) > 1 and self._admins.is_admin(event.user_openid):
                 raw = reset_parts[1].strip()
