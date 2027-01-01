@@ -2887,7 +2887,7 @@ class ChatHandler:
 
     @staticmethod
     def _command_prefixes(custom: str) -> list[str]:
-        return ["/"] if custom == "/" else [custom, "/"]
+        return [custom or "/"]
 
     @staticmethod
     def _match_prefix(text: str, prefixes: list[str]) -> str:
