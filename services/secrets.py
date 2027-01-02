@@ -262,6 +262,8 @@ class SecretStore:
             mapping: dict[str, str] = {}
             for name in unique:
                 value = self.get(scope, name)
+                if "-----BEGIN " in value and not value.endswith("\n"):
+                    value += "\n"
                 path = secret_dir / ("k" + os.urandom(8).hex())
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
