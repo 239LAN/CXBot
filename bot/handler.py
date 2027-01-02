@@ -757,7 +757,7 @@ class ChatHandler:
         progress_lines = [str(x) for x in (snap.get("progress_lines") or []) if x]
         if progress_lines:
             pieces.append("\n".join(progress_lines))
-        pieces.append("【任务中断，请发送“继续”以继续任务。】")
+        pieces.append("任务中断，请发送“继续”以继续任务。")
         text = "\n\n".join(pieces)
         try:
             sent, _rest = await asyncio.wait_for(
