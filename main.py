@@ -141,6 +141,10 @@ async def run(config: Config) -> None:
         )
         if console is not None:
             console.bind_handler(handler)
+        try:
+            await handler.recover_interrupted()
+        except Exception:
+            logger.exception("重启恢复中断任务失败，继续启动")
         gateway = GatewayClient(
             config,
             api,

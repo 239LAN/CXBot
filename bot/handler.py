@@ -237,6 +237,8 @@ class RunState:
     progress: object | None = None  # ProgressTracker，取消时补发未发出的工具提示
     progress_on: bool = False  # 过程显示是否开启
     progress_sent: int = 0  # 已经发出的工具提示条数
+    event: MessageEvent | None = None  # 原始消息事件，供重启后恢复发送
+    snapshot_at: float = 0.0  # 上次写入运行快照的时间
 
 
 @dataclass
@@ -613,6 +615,7 @@ class ChatHandler:
             return
         key = event.context_key
         state = RunState()
+        state.event = event
         task = asyncio.create_task(self._run_serialized(event, state))
         state.task = task
         self._runs.setdefault(key, []).append(state)
@@ -626,7 +629,11 @@ class ChatHandler:
             await self._handle_event(event, state)
 
     async def shutdown(self) -> None:
-        """退出前取消所有仍在处理的会话任务。"""
+        """退出前保存运行快照并取消所有仍在处理的会话任务。"""
+        for states in self._runs.values():
+            for state in states:
+                if state.task is not None and not state.task.done():
+                    self._save_snapshot(state, force=True)
         tasks = [
             state.task
             for states in self._runs.values()
@@ -638,6 +645,133 @@ class ChatHandler:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _save_snapshot(self, state: RunState, force: bool = False) -> None:
+        """把正在处理任务的进度写入数据库，供进程重启后补发已完成部分。"""
+        event = state.event
+        if event is None or not state.task_id:
+            return
+        now = time.monotonic()
+        if not force and now - state.snapshot_at < 1.0:
+            return
+        state.snapshot_at = now
+        progress_lines: list[str] = []
+        tracker = state.progress
+        if state.progress_on and tracker is not None:
+            items = getattr(tracker, "items", [])
+            for item in items[state.progress_sent :]:
+                line = f"[{item.label}]"
+                if line not in progress_lines:
+                    progress_lines.append(line)
+        payload = {
+            "key": event.context_key,
+            "task_id": state.task_id,
+            "kind": event.kind,
+            "msg_id": event.msg_id,
+            "user_openid": event.user_openid,
+            "group_openid": event.group_openid,
+            "mentioned": bool(event.mentioned),
+            "reply_seq_start": int(event.reply_seq_start or 1),
+            "partial": state.partial,
+            "answer": state.answer,
+            "generated": state.generated,
+            "streaming": bool(state.streaming),
+            "next_seq": int(state.next_seq or 1),
+            "assistant_row": int(state.assistant_row or 0),
+            "progress_lines": progress_lines,
+        }
+        try:
+            self._contexts.save_snapshot(state.task_id, event.context_key, state.task_id, payload)
+        except Exception:
+            logger.debug("写入运行快照失败", exc_info=True)
+
+    async def recover_interrupted(self) -> None:
+        """启动时修复上次异常退出留下的任务，并尝试补发已完成内容。"""
+        try:
+            affected = self._contexts.interrupt_running_tasks()
+        except Exception:
+            logger.exception("重启恢复：修复中断任务失败")
+            return
+        if affected:
+            logger.info("重启恢复：标记 %d 个任务为中断", len(affected))
+        affected_ids = {str(item.get("task_id") or "") for item in affected}
+        snapshots = self._contexts.load_snapshots()
+        for snap in snapshots:
+            sid = str(snap.get("_sid") or "")
+            task_id = str(snap.get("task_id") or "")
+            if task_id not in affected_ids:
+                self._contexts.delete_snapshot(sid)
+                continue
+            try:
+                await self._recover_snapshot(snap)
+            except Exception:
+                logger.exception("重启恢复：补发失败，已放弃：%s", snap.get("key"))
+            finally:
+                self._contexts.delete_snapshot(sid)
+
+    async def _recover_snapshot(self, snap: dict) -> None:
+        key = str(snap.get("key") or "")
+        task_id = str(snap.get("task_id") or "")
+        kind = str(snap.get("kind") or ("group" if key.startswith("group:") else "c2c"))
+        msg_id = str(snap.get("msg_id") or "")
+        user_openid = str(snap.get("user_openid") or "")
+        group_openid = snap.get("group_openid")
+        if kind == "group" and not group_openid:
+            group_openid = key.split(":", 1)[-1]
+        if not user_openid and kind == "c2c":
+            user_openid = key.split(":", 1)[-1]
+        event = MessageEvent(
+            kind=kind,
+            msg_id=msg_id,
+            content="",
+            user_openid=user_openid,
+            group_openid=group_openid,
+            mentioned=bool(snap.get("mentioned", True)),
+            reply_seq_start=int(snap.get("reply_seq_start") or 1),
+        )
+        # 把已生成内容补写进上下文，之后 /继续 才能接着写
+        generated = str(snap.get("generated") or snap.get("answer") or snap.get("partial") or "")
+        if generated:
+            try:
+                self._save_assistant_text(
+                    key,
+                    task_id,
+                    generated,
+                    row_id=int(snap.get("assistant_row") or 0),
+                )
+            except Exception:
+                logger.debug("重启恢复：补写助手内容失败", exc_info=True)
+        start_seq = max(1, int(snap.get("next_seq") or 1))
+        max_replies = MAX_CHUNKS if kind == "group" else MAX_C2C_PASSIVE_REPLIES
+        remaining_slots = max_replies - start_seq + 1
+        if remaining_slots <= 0:
+            logger.warning("重启恢复：被动回复次数已用完，放弃补发：%s", key)
+            return
+        pieces: list[str] = []
+        partial = str(snap.get("partial") or "")
+        streamed = bool(snap.get("streaming"))
+        if partial and not streamed:
+            cap = max(200, self._config.max_reply_chars * max(1, remaining_slots - 1))
+            if len(partial) > cap:
+                partial = partial[:cap].rstrip() + "…"
+            pieces.append(partial)
+        progress_lines = [str(x) for x in (snap.get("progress_lines") or []) if x]
+        if progress_lines:
+            pieces.append("\n".join(progress_lines))
+        pieces.append("【任务中断，请发送“继续”以继续任务。】")
+        text = "\n\n".join(pieces)
+        try:
+            sent, _rest = await asyncio.wait_for(
+                self._reply(event, text, start_seq=start_seq, task_id=task_id),
+                timeout=15.0,
+            )
+        except Exception:
+            logger.warning("重启恢复：发送超时或失败，放弃补发：%s", key)
+            return
+        if not sent:
+            logger.warning("重启恢复：发送未成功，放弃补发：%s", key)
+        else:
+            logger.info("重启恢复：已补发中断任务内容：%s", key)
+
     def _finish_run(self, key: str, state: RunState, task: asyncio.Task) -> None:
         states = self._runs.get(key)
         if states and state in states:
@@ -648,6 +782,11 @@ class ChatHandler:
             self._context_locks.pop(key, None)
         if task.cancelled():
             return
+        if state.task_id:
+            try:
+                self._contexts.delete_snapshot(state.task_id)
+            except Exception:
+                logger.debug("清理运行快照失败", exc_info=True)
         try:
             exc = task.exception()
         except asyncio.CancelledError:
@@ -680,6 +819,8 @@ class ChatHandler:
         )
         self._contexts.finish_task(state.task_id, TASK_CANCELLED)
         state.context_written = True
+        with contextlib.suppress(Exception):
+            self._contexts.delete_snapshot(state.task_id)
 
     def _save_assistant_text(
         self,
@@ -814,6 +955,10 @@ class ChatHandler:
         pieces.append("已取消当前会话的任务。")
         # 流式消息或已发文件占用的序号之后继续，避免 msg_seq 重复
         await self._reply(event, "\n\n".join(pieces), start_seq=start_seq)
+        for state in states:
+            if state.task_id:
+                with contextlib.suppress(Exception):
+                    self._contexts.delete_snapshot(state.task_id)
 
     async def _handle_batch_commands(self, event: MessageEvent, text: str) -> bool:
         custom_prefix = await self._command_prefix(event.context_key)
@@ -1087,6 +1232,7 @@ class ChatHandler:
         )
         if state is not None:
             state.task_id = task_id
+            self._save_snapshot(state, force=True)
         # 生成一律以服务端存储为准，其中已包含当前用户输入
         messages = self._contexts.load(key, max_tokens=context_limit)
 
@@ -1431,6 +1577,7 @@ class ChatHandler:
             )
         if state is not None:
             state.task_id = task_id
+            self._save_snapshot(state, force=True)
         messages = self._contexts.load(key, max_tokens=context_limit)
         thinking = await self._preferences.get(key, "thinking")
         thinking_enabled, reasoning_effort = self._thinking_params(thinking)
@@ -1982,6 +2129,7 @@ class ChatHandler:
                 body += text[:room]
                 if run_state is not None:
                     run_state.partial = body
+                    self._save_snapshot(run_state)
 
         def persist_assistant(force: bool = False) -> None:
             """把已生成的正文随时写库：被截断、被取消时也不丢内容。"""
@@ -2001,6 +2149,8 @@ class ChatHandler:
                 if run_state is not None:
                     run_state.generated = generated_all
             self._contexts.update_assistant(assistant_row, generated_all)
+            if run_state is not None:
+                self._save_snapshot(run_state)
 
         def round_seconds() -> float | None:
             """本轮思考耗时，未出现思考内容时返回 None。"""
@@ -2219,6 +2369,7 @@ class ChatHandler:
             await flush(force=True)
             if run_state is not None and qq_progress:
                 run_state.progress_sent = len(progress.items)
+                self._save_snapshot(run_state)
 
         async def flush(force: bool = False) -> None:
             async with flush_lock:
@@ -2757,6 +2908,8 @@ class ChatHandler:
                 task_id,
                 "done" if not (llm_failed or rounds_exhausted) else TASK_CANCELLED,
             )
+            with contextlib.suppress(Exception):
+                self._contexts.delete_snapshot(task_id)
         if run_state is not None:
             run_state.context_written = True
 
@@ -3761,6 +3914,8 @@ class ChatHandler:
                 notify = f"模型调用失败：{_brief_llm_error(exc)}"
                 self._save_assistant_text(key, task_id, notify)
                 self._contexts.finish_task(task_id, TASK_CANCELLED)
+                with contextlib.suppress(Exception):
+                    self._contexts.delete_snapshot(task_id)
                 if run_state is not None:
                     run_state.context_written = True
                 await self._reply(event, notify, markdown=markdown)
@@ -3769,6 +3924,8 @@ class ChatHandler:
                 logger.exception("生成回复失败：%s", key)
                 self._save_assistant_text(key, task_id, fallback)
                 self._contexts.finish_task(task_id, TASK_CANCELLED)
+                with contextlib.suppress(Exception):
+                    self._contexts.delete_snapshot(task_id)
                 if run_state is not None:
                     run_state.context_written = True
                 await self._reply(event, fallback, markdown=markdown)
@@ -3779,6 +3936,7 @@ class ChatHandler:
             if run_state is not None and answer:
                 run_state.partial = answer
                 run_state.answer = answer
+                self._save_snapshot(run_state, force=True)
             await self._charge_usage(
                 key, usage, unlimited=unlimited, model_rate=state.model_rate
             )
@@ -4002,6 +4160,8 @@ class ChatHandler:
             reasoning_seconds=reasoning_seconds,
         )
         self._contexts.finish_task(task_id, "done")
+        with contextlib.suppress(Exception):
+            self._contexts.delete_snapshot(task_id)
         if run_state is not None:
             run_state.context_written = True
             run_state.answer = answer

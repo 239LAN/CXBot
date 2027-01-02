@@ -45,6 +45,7 @@ TASK_RUNNING = "running"
 TASK_DONE = "done"
 TASK_TRUNCATED = "truncated"  # 还没写完，等 /继续
 TASK_CANCELLED = "cancelled"
+TASK_INTERRUPTED = "interrupted"  # 进程重启导致中断，等待用户 /继续
 TASK_LIMITED = "limited"  # 达到存储上限被淘汰前留下的状态（不落库）
 
 
@@ -437,6 +438,13 @@ class ContextStore:
                     k TEXT PRIMARY KEY,
                     v TEXT
                 );
+                CREATE TABLE IF NOT EXISTS run_snapshots (
+                    sid TEXT PRIMARY KEY,
+                    key TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
 
@@ -537,9 +545,9 @@ class ContextStore:
         """最近一个还没写完、等 /继续 的任务。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT task_id FROM tasks WHERE key = ? AND status = ?"
+                "SELECT task_id FROM tasks WHERE key = ? AND status IN (?, ?)"
                 " ORDER BY created_at DESC LIMIT 1",
-                (key, TASK_TRUNCATED),
+                (key, TASK_TRUNCATED, TASK_INTERRUPTED),
             ).fetchone()
         return str(row["task_id"]) if row else ""
 
@@ -547,9 +555,125 @@ class ContextStore:
         with self._lock:
             self._conn.execute(
                 "UPDATE tasks SET status = ?, updated_at = ?"
-                " WHERE key = ? AND status = ?",
-                (TASK_DONE, time.time(), key, TASK_TRUNCATED),
+                " WHERE key = ? AND status IN (?, ?, ?)",
+                (TASK_DONE, time.time(), key, TASK_TRUNCATED, TASK_INTERRUPTED, TASK_RUNNING),
             )
+
+    # ---------- 运行快照与重启恢复 ----------
+
+    def save_snapshot(self, sid: str, key: str, task_id: str, payload: dict) -> None:
+        """记录正在处理任务的进度，供进程重启后补发已完成内容。"""
+        if not sid or not task_id:
+            return
+        text = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO run_snapshots(sid, key, task_id, payload, updated_at)"
+                " VALUES(?,?,?,?,?)"
+                " ON CONFLICT(sid) DO UPDATE SET payload=excluded.payload,"
+                " updated_at=excluded.updated_at",
+                (sid, key, task_id, text, time.time()),
+            )
+
+    def load_snapshots(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sid, payload, updated_at FROM run_snapshots"
+                " ORDER BY updated_at"
+            ).fetchall()
+        items: list[dict] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                payload["_sid"] = str(row["sid"])
+                payload["_updated_at"] = float(row["updated_at"] or 0)
+                items.append(payload)
+        return items
+
+    def delete_snapshot(self, sid: str) -> None:
+        if not sid:
+            return
+        with self._lock:
+            self._conn.execute("DELETE FROM run_snapshots WHERE sid = ?", (sid,))
+
+    def interrupt_running_tasks(self) -> list[dict]:
+        """把上次进程遗留的 running 任务标记为中断，并补齐缺失的工具结果。
+
+        返回受影响的 [{"task_id":..., "key":...}]。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_id, key FROM tasks WHERE status = ?",
+                (TASK_RUNNING,),
+            ).fetchall()
+            affected: list[dict] = []
+            for row in rows:
+                task_id = str(row["task_id"])
+                key = str(row["key"])
+                self._repair_task_tools_locked(key, task_id)
+                self._conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                    (TASK_INTERRUPTED, time.time(), task_id),
+                )
+                affected.append({"task_id": task_id, "key": key})
+            return affected
+
+    def _repair_task_tools_locked(self, key: str, task_id: str) -> int:
+        """给中断任务里没有结果的 tool_calls 补占位 tool 消息，避免请求被拒。"""
+        rows = self._conn.execute(
+            "SELECT id, role, extra, ts FROM messages"
+            " WHERE key = ? AND task_id = ? ORDER BY id",
+            (key, task_id),
+        ).fetchall()
+        pending: list[str] = []
+        last_ts = float(rows[-1]["ts"] or time.time()) if rows else time.time()
+        inserted = 0
+        for row in rows:
+            role = str(row["role"] or "")
+            if role == "tool":
+                extra = _load_extra(row["extra"])
+                tool_id = str(extra.get("tool_call_id") or "")
+                if tool_id in pending:
+                    pending.remove(tool_id)
+                continue
+            if role != "assistant":
+                continue
+            extra = _load_extra(row["extra"])
+            calls = extra.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_id = str(call.get("id") or "")
+                    if call_id and call_id not in pending:
+                        pending.append(call_id)
+        for tool_id in pending:
+            name = ""
+            for row in rows:
+                if str(row["role"] or "") != "assistant":
+                    continue
+                extra = _load_extra(row["extra"])
+                for call in extra.get("tool_calls") or []:
+                    if isinstance(call, dict) and str(call.get("id") or "") == tool_id:
+                        fn = call.get("function")
+                        if isinstance(fn, dict):
+                            name = str(fn.get("name") or "")
+            self._insert_message(
+                key,
+                task_id,
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_id,
+                    "name": name,
+                    "content": "任务因进程重启中断，工具未执行。",
+                    "ts": last_ts,
+                },
+            )
+            inserted += 1
+        return inserted
 
     def task_messages(self, key: str, task_id: str) -> list[dict]:
         with self._lock:
