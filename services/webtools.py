@@ -78,18 +78,20 @@ class WebTools:
                         "name": SEARCH_TOOL,
                         "description": (
                             "联网搜索网页，返回若干结果的标题、链接、摘要与发布时间，"
-                            "适合查询实时信息、新闻、资料线索；需要看正文时再用 web_fetch。"
-                            "支持搜索语法，例如 site:github.com、lang:zh、after:2025。"
+                            "适用于查询实时信息、新闻和资料线索。需要查看正文时应再调用 web_fetch。"
                         ),
                         "parameters": {
                             "type": "object",
                             "properties": {
-                                "query": {"type": "string", "description": "搜索关键词"},
+                                "query": {
+                                    "type": "string",
+                                    "description": "搜索关键词；支持 site:github.com、lang:zh、after:2025 等搜索语法。",
+                                },
                                 "count": {
                                     "type": "integer",
                                     "description": (
-                                        f"返回条数 1-{MAX_SEARCH_COUNT}，"
-                                        f"默认 {self._config.web_search_count}"
+                                        f"返回条数，范围 1 至 {MAX_SEARCH_COUNT}，"
+                                        f"默认 {self._config.web_search_count}。"
                                     ),
                                 },
                             },
@@ -105,18 +107,17 @@ class WebTools:
                     "function": {
                         "name": FETCH_TOOL,
                         "description": (
-                            "抓取指定网页，返回页面标题与 Markdown 正文；"
-                            "只支持 http/https 网址。"
+                            "抓取指定网页，返回页面标题与 Markdown 正文，仅支持 http 与 https 网址。"
                         ),
                         "parameters": {
                             "type": "object",
                             "properties": {
-                                "url": {"type": "string", "description": "要抓取的网页地址"},
+                                "url": {"type": "string", "description": "要抓取的网页地址。"},
                                 "max_chars": {
                                     "type": "integer",
                                     "description": (
                                         "正文最多返回的字符数，"
-                                        f"默认 {self._config.web_fetch_max_chars}"
+                                        f"默认 {self._config.web_fetch_max_chars}。"
                                     ),
                                 },
                             },

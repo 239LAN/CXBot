@@ -327,13 +327,16 @@ SEND_FILE_SCHEMA = {
     "function": {
         "name": "send_file",
         "description": (
-            "把私有空间中的文件直接发送给当前用户（单个文件最大 200MB，超过 5MB 会自动分片上传）。"
-            "发送后用户会收到文件卡片；每次发送会占用一次被动回复次数。"
+            "将私有空间中的文件直接发送给当前用户，发送后用户将收到文件卡片，"
+            "每次发送占用一次被动回复次数。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "要发送的文件相对路径"}
+                "path": {
+                    "type": "string",
+                    "description": "要发送的文件相对路径；单个文件最大 200MB，超过 5MB 时自动分片上传。",
+                }
             },
             "required": ["path"],
         },
@@ -345,24 +348,24 @@ SAVE_ATTACHMENT_SCHEMA = {
     "function": {
         "name": "save_attachment",
         "description": (
-            "把用户发来的附件（图片、文件，不含语音）完整下载到私有空间，不做截断。"
-            "index 从 1 开始，对应提示中的[可处理附件]列表；"
-            "path 省略时使用原文件名，overwrite=true 可覆盖同名文件。"
-            "空间不足（已用空间 + 附件大小 > 总空间）时会直接报错，不会写入半个文件。"
-            "要先看图片或解析文件，必须先用本工具下载，再用 view_image 查看图片、"
-            "或用 run_command 读取文件，附件内容不会自动出现在上下文里。"
+            "将用户发送的附件完整下载到私有空间，不做截断，支持图片与文件，不包含语音。"
+            "空间不足时直接报错，不写入不完整文件；查看图片或解析文件前必须先下载，"
+            "附件内容不会自动进入上下文。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "index": {"type": "integer", "description": "附件序号，从 1 开始"},
+                "index": {
+                    "type": "integer",
+                    "description": "附件序号，从 1 开始，对应提示中的可处理附件清单。",
+                },
                 "path": {
                     "type": "string",
-                    "description": "保存到私有空间的相对路径，可省略",
+                    "description": "保存到私有空间的相对路径；省略时使用原文件名。",
                 },
                 "overwrite": {
                     "type": "boolean",
-                    "description": "同名文件是否覆盖，默认 false",
+                    "description": "同名文件是否覆盖，默认 false。",
                 },
             },
             "required": ["index"],
@@ -375,17 +378,16 @@ VIEW_IMAGE_SCHEMA = {
     "function": {
         "name": VIEW_IMAGE_TOOL,
         "description": (
-            "查看私有空间中的图片：读取指定图片并放进你这边的上下文，"
-            "之后就能看到画面内容（会自动压缩到模型可读的大小）。"
-            "只能看私有空间里的文件，用户发来的图片要先 save_attachment 下载。"
-            "返回图片的路径、尺寸与大小说明。"
+            "查看私有空间中的图片并加入模型上下文，随后可获取画面内容，"
+            "图片会自动压缩至模型可读大小。仅支持私有空间文件，"
+            "用户发送的图片需先通过 save_attachment 下载。返回图片路径、尺寸与大小说明。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "图片在私有空间中的相对路径",
+                    "description": "图片在私有空间中的相对路径。",
                 }
             },
             "required": ["path"],
@@ -399,14 +401,10 @@ BOT_COMMAND_SCHEMA = {
     "function": {
         "name": BOT_COMMAND_TOOL,
         "description": (
-            "执行 CXBot 自身的聊天指令，写法与用户直接发送的指令完全一致（以 / 开头），"
-            "例如 /motd mc.hypixel.net、/thinking high、/progress on、/welcome on。"
-            "权限与用户本人完全一致：群聊中只有群主、群管理员或 Bot 管理员能修改本群设置，"
-            "管理员指令不对模型开放；权限不足时指令会直接返回拒绝原因，"
-            "如实转告用户即可，不要想办法绕过。"
-            "适合在用户明确要求时替用户改设置，或查询服务器状态、空间占用、额度与版本；"
-            "不要因为用户描述偏好或假设而主动调整。修改从下一条消息开始生效，"
-            "回复时不要提及工具名称。"
+            "执行 CXBot 自身的聊天指令，写法与用户直接发送的指令一致，均以 / 开头。"
+            "权限与用户本人一致；群聊中仅群主、群管理员或 Bot 管理员可修改本群设置，"
+            "管理员指令不对模型开放。权限不足时指令直接返回拒绝原因，应如实转告用户，不得绕过。"
+            "修改从下一条消息开始生效，回复时不得提及工具名称。"
         ),
         "parameters": {
             "type": "object",
@@ -414,8 +412,9 @@ BOT_COMMAND_SCHEMA = {
                 "command": {
                     "type": "string",
                     "description": (
-                        "完整的指令文本，与用户发送的一致，例如 /progress on、"
-                        "/thinking high、/welcome prompt 群规在公告里、/motd mc.hypixel.net"
+                        "完整指令文本，与用户发送的一致，例如 /motd mc.hypixel.net、/think high、"
+                        "/progress on、/welcome prompt 群规在公告里。适用于用户明确要求时替用户修改设置，"
+                        "或查询服务器状态、空间占用、额度与版本；不得因用户描述偏好或假设主动调整。"
                     ),
                 }
             },
@@ -429,18 +428,26 @@ SECRET_SAVE_SCHEMA = {
     "function": {
         "name": "secret_save",
         "description": (
-            "把密码、令牌或密钥保存到当前会话的加密密钥库，只能写不能读；"
-            "也可以用 command 执行一条沙箱命令并把命令输出直接存为密钥，输出不会回显。"
-            "后续命令中用 {{secret:名称}} 占位符，执行时自动替换为临时密钥文件路径。"
+            "将密码、令牌或密钥保存到当前会话的加密密钥库，仅支持写入，不支持读取。"
+            "保存后可在命令中通过 {{secret:名称}} 占位符引用。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "密钥名称，字母数字与 . _ -，最长 32"},
-                "value": {"type": "string", "description": "要保存的密钥内容，与 command 二选一"},
-                "command": {"type": "string", "description": "执行命令并把标准输出保存为密钥，与 value 二选一"},
-                "reason": {"type": "string", "description": "这次保存的目的"},
-                "timeout": {"type": "integer", "description": "command 的超时秒数，范围 1-30，默认 10"},
+                "name": {
+                    "type": "string",
+                    "description": "密钥名称，仅允许字母、数字与 . _ -，最长 32 个字符。",
+                },
+                "value": {"type": "string", "description": "要保存的密钥内容，与 command 二选一。"},
+                "command": {
+                    "type": "string",
+                    "description": "执行一条沙箱命令并将标准输出保存为密钥，输出不回显，与 value 二选一。",
+                },
+                "reason": {"type": "string", "description": "本次保存目的。"},
+                "timeout": {
+                    "type": "integer",
+                    "description": "command 的超时秒数，范围 1 至 30，默认 10。",
+                },
             },
             "required": ["name"],
         },

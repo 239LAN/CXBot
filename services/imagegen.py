@@ -85,21 +85,12 @@ class ImageClient:
     def schemas(self) -> list[dict]:
         if not self.enabled:
             return []
-        models_desc = "；".join(
-            f"{name}（{desc or f'成本倍率 {rate:g}'}）"
-            for name, rate, desc in self._models
-        )
+        models_desc = "、".join(name for name, _rate, _desc in self._models)
         description = (
-            "根据文字描述生成一张图片，保存到当前会话的私有空间（不会直接发给用户，"
-            "也不会占用被动回复次数）。"
-            f"计费为基准 {self.credits} 积分 × 所选模型倍率，倍率越高通常画质越好、消耗越多。"
-            f"可用模型（按成本从低到高）：{models_desc}。"
-            "请根据任务难度自行选择 model，不要询问用户用哪个模型；"
-            "模型名称是内部信息，禁止在回复中向用户透露，也不允许用户指定模型。"
-            "prompt 要具体：主体、风格、构图、光线、画面内文字等；"
-            "用户要求画图时直接调用，不必先反问。"
-            "默认存为 generated/cxbot-image-<时间戳>.<扩展名>，可用 path 指定保存路径或目录；"
-            "生成后返回保存路径，需要给用户看时再调用 send_file 发送。"
+            "根据文字描述生成图片并保存至当前会话私有空间，不会直接发送给用户，"
+            "也不占用被动回复次数。"
+            f"计费为基准 {self.credits} 积分乘以所选模型倍率，倍率越高通常画质越好且消耗越多。"
+            "生成后返回保存路径，需要向用户展示时调用 send_file 发送。"
         )
         return [
             {
@@ -112,24 +103,30 @@ class ImageClient:
                         "properties": {
                             "prompt": {
                                 "type": "string",
-                                "description": f"画面描述，不超过 {MAX_PROMPT_CHARS} 字",
+                                "description": (
+                                    f"画面描述，不超过 {MAX_PROMPT_CHARS} 字；应明确主体、风格、构图、光线、"
+                                    "画面内文字等要素。用户要求画图时直接调用，无需反问。"
+                                ),
                             },
                             "model": {
                                 "type": "string",
                                 "enum": [name for name, _rate, _desc in self._models],
-                                "description": "按任务难度自行选择，用户不能指定",
+                                "description": (
+                                    "按任务难度自行选择，不得询问用户，也不允许用户指定。"
+                                    f"可用模型按成本从低到高为：{models_desc}。模型名称为内部信息，禁止向用户透露。"
+                                ),
                             },
                             "size": {
                                 "type": "string",
                                 "enum": self._sizes,
-                                "description": f"图片尺寸，默认 {self._default_size()}",
+                                "description": f"图片尺寸，默认 {self._default_size()}。",
                             },
                             "path": {
                                 "type": "string",
                                 "description": (
-                                    "保存到私有空间的相对路径，可省略。"
-                                    "以 / 结尾或只写目录名（如 images）时自动生成文件名；"
-                                    "写完整文件名（如 images/cat.png）则按原名保存。"
+                                    "保存路径或目录，可省略；默认保存为 generated/cxbot-image-<时间戳>.<扩展名>。"
+                                    "以 / 结尾或只写目录名时自动生成文件名，例如 images；"
+                                    "写完整文件名时按原名保存，例如 images/cat.png。"
                                 ),
                             },
                         },

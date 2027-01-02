@@ -28,21 +28,20 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "show_file",
             "description": (
-                "把私有空间中的文本文件内容直接展示给用户（追加到回复里，"
-                "不是只给自己看）。可用 start_line / end_line 指定行范围（从 1 开始，"
-                "包含结束行）。展示后不要再重复粘贴同一段内容；文件较长时请分批指定行数展示。"
+                "将私有空间中的文本文件内容直接展示给用户，内容追加到回复中。"
+                "展示后不得重复粘贴相同内容；文件较长时应分批展示。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件相对路径，例如 notes/todo.md"},
+                    "path": {"type": "string", "description": "文件相对路径，例如 notes/todo.md。"},
                     "start_line": {
                         "type": "integer",
-                        "description": "起始行号（含），从 1 开始，可省略",
+                        "description": "起始行号，从 1 开始，包含该行；省略时从第一行开始。",
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "结束行号（含），可省略",
+                        "description": "结束行号，包含该行；省略时展示至文件末尾。",
                     },
                 },
                 "required": ["path"],
@@ -54,33 +53,37 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "run_command",
             "description": (
-                "在当前会话空间内执行 shell 命令，空间的查看、读写、编辑、复制、移动、"
-                "删除与统计一律用它完成（ls / cat / sed / rm / du 等）。"
-                "命令的工作目录就是当前会话空间，默认超时 10 秒，输出最多 8000 字符。"
-                "运行环境为受限沙箱（Linux 优先使用 bubblewrap，隔离进程；仅私有空间可写），"
-                "网络是否可用由部署配置决定，通常可以访问外网，需要查网页时用 curl 抓取。"
-                "可用 cat 等命令读取默认记忆文件 MEMORY.md，或重定向写入其中。"
-                "命令中可使用 {{secret:名称}} 占位符，执行时替换为当前会话密钥库中对应密钥的临时文件路径。"
-                "不要用于安装系统软件或修改系统文件。"
+                "在当前会话空间内执行 shell 命令，用于空间内文件与目录的查看、读写、编辑、复制、移动、删除和统计。"
+                "命令工作目录为当前会话空间，运行于受限沙箱，Linux 环境优先使用 bubblewrap 隔离进程，"
+                "仅私有空间可写；网络可用性由部署配置决定。单次输出上限 8000 字符，"
+                "可使用 cat 等命令读取或重定向写入默认记忆文件 MEMORY.md，不得用于安装系统软件或修改系统文件。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "要执行的 shell 命令"},
+                    "command": {
+                        "type": "string",
+                        "description": (
+                            "要执行的 shell 命令；可使用 {{secret:名称}} 占位符，"
+                            "执行时替换为当前会话密钥库中对应密钥的临时文件路径。"
+                        ),
+                    },
                     "reason": {
                         "type": "string",
                         "description": (
-                            "这次执行的目的，会展示给用户看，例如「提交代码到GitHub」"
-                            "「整理下载的图片」。能写就写，一句话说清要做什么。"
+                            "本次执行目的，将展示给用户，例如「提交代码到GitHub」「整理下载的图片」。"
+                            "应简洁说明执行目标。"
                         ),
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "超时秒数，范围 1-30，默认 10",
+                        "description": "超时秒数，范围 1 至 30，默认 10。",
                     },
                     "secret_name": {
                         "type": "string",
-                        "description": "可选，把命令标准输出直接保存为当前会话密钥库中的该名称，输出不回显",
+                        "description": (
+                            "可选。指定后将命令标准输出保存为当前会话密钥库中的该名称，命令输出不回显。"
+                        ),
                     },
                 },
                 "required": ["command"],
